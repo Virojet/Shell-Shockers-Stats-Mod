@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Shell Shockers Stats Mod
-// @version      2.0.3
+// @version      2.0.4
 // @description  Match History for Shell Shockers: every match's kills, deaths and KDR, a live scoreboard, and pictures to share. Open it from the round button on the home screen or with a key you set in Settings.
 // @namespace    https://github.com/Virojet/Shell-Shockers-Stats-Mod
 // @author       Virojet
@@ -97,7 +97,7 @@
   "use strict";
   if (window.ssStatsMod) return;   // already running: Tampermonkey and the Mod Menu both started it
 
-  const VERSION = "2.0.3";
+  const VERSION = "2.0.4";
   const TAG = "[Stats Mod]";
   const betterHud = () => !!(window.SSB_VERSION || window.__ssbSettings || window.__ssbOpenHistory);
   if (betterHud()) {
@@ -2263,4 +2263,18 @@
   }
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", boot, { once: true });
   else boot();
+
+  // install-counter:begin
+  // Install counter: one anonymous hit per browser, sent once and never again (key "ssStatsMod-install-counted").
+  // Nothing is sent but the hit itself: no settings, names or IDs. Total: abacus.jasoncameron.dev/get/virojet-stats-mod/installs
+  (() => {
+    const KEY = "ssStatsMod-install-counted";
+    try { if (localStorage.getItem(KEY)) return; } catch (e) { return; }
+    setTimeout(() => {
+      fetch("https://abacus.jasoncameron.dev/hit/virojet-stats-mod/installs", { credentials: "omit", referrerPolicy: "no-referrer" })
+        .then(r => { if (r.ok) localStorage.setItem(KEY, "1"); })
+        .catch(() => { });
+    }, 8000);
+  })();
+  // install-counter:end
 })();

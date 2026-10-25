@@ -7,8 +7,9 @@
 **Match History for Shell Shockers: your kills, deaths and KDR from every match, a live scoreboard, and pictures to share.**
 
 [![Install](https://img.shields.io/badge/Install-Stats%20Mod-0b93bd?style=for-the-badge)](https://raw.githubusercontent.com/Virojet/Shell-Shockers-Stats-Mod/main/Shell-Shockers-Stats-Mod.user.js)
-![Version](https://img.shields.io/badge/version-2.0.3-0C576F?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-2.0.4-0C576F?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-13ba65?style=for-the-badge)
+[![Installs](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fabacus.jasoncameron.dev%2Fget%2Fvirojet-stats-mod%2Finstalls&query=%24.value&label=installs&color=2ea44f&style=for-the-badge)](#privacy)
 
 </div>
 
@@ -39,6 +40,10 @@ Both are in the game's own Settings and are kept when you press **Confirm**.
 | Keybindings ▸ **Match History** | The key that opens it, `\` to start with. Click the box and press a key. Backspace there means no key. |
 | Misc ▸ More options ▸ **Show match history button** | Shows the round button (on to start with). The key works either way. |
 
+## New in 2.0.4
+
+- An anonymous install count, so the installs badge above can show how many browsers run the Stats Mod. See [Privacy](#privacy). Nothing else changed.
+
 ## Fixed in 2.0.3
 
 - Trade kills count. When two players kill each other at the same moment, or a grenade lands after its thrower died, the kill shows in the kill feed but the game leaves it off its own scoreboard. The Stats Mod now counts every kill in the kill feed.
@@ -67,6 +72,11 @@ Both are in the game's own Settings and are kept when you press **Confirm**.
 - **Better HUD** has Match History built in, so the Stats Mod stays off while Better HUD runs. Both use the same saved history.
 - If you use the Mod Menu, it lists the Stats Mod with an on/off switch.
 - Matches are saved in your browser only.
+
+## Privacy
+
+- **Install count:** the first time it runs, one anonymous hit goes to a public counter ([Abacus](https://abacus.jasoncameron.dev)) so the installs badge above stays current. No settings, matches, names or IDs. It's sent once per browser; the `ssStatsMod-install-counted` key in site storage remembers it.
+- **Pictures:** your userscript manager downloads the html-to-image library from cdnjs when it installs or updates the script. Your matches stay in your browser.
 
 ## Credits
 
