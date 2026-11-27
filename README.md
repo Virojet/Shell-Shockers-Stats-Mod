@@ -7,7 +7,7 @@
 **Match History for Shell Shockers: your kills, deaths and KDR from every match, a live scoreboard, and pictures to share.**
 
 [![Install](https://img.shields.io/badge/Install-Stats%20Mod-0b93bd?style=for-the-badge)](https://raw.githubusercontent.com/Virojet/Shell-Shockers-Stats-Mod/main/Shell-Shockers-Stats-Mod.user.js)
-![Version](https://img.shields.io/badge/version-2.0.4-0C576F?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-2.0.5-0C576F?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-13ba65?style=for-the-badge)
 [![Installs](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fabacus.jasoncameron.dev%2Fget%2Fvirojet-stats-mod%2Finstalls&query=%24.value&label=installs&color=2ea44f&style=for-the-badge)](#privacy)
 
@@ -39,6 +39,13 @@ Both are in the game's own Settings and are kept when you press **Confirm**.
 |---|---|
 | Keybindings ▸ **Match History** | The key that opens it, `\` to start with. Click the box and press a key. Backspace there means no key. |
 | Misc ▸ More options ▸ **Show match history button** | Shows the round button (on to start with). The key works either way. |
+
+## Fixed in 2.0.5
+
+- Player names like `__proto__`, `constructor`, or `toString` no longer collide with `Object.prototype` in match tracking.
+- Periodic Match History writes wait while you are aiming (pointer-locked) and flush when you pause, leave, or close the tab, preventing mid-match save hitches.
+- Scoreboard picture font embedding now loads only the Latin subset and verifies HTTP status before encoding.
+- Added all 77 official Shell Shockers mirror domains to `@match`.
 
 ## New in 2.0.4
 

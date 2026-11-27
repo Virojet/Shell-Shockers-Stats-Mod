@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Shell Shockers Stats Mod
-// @version      2.0.4
+// @version      2.0.5
 // @description  Match History for Shell Shockers: every match's kills, deaths and KDR, a live scoreboard, and pictures to share. Open it from the round button on the home screen or with a key you set in Settings.
 // @namespace    https://github.com/Virojet/Shell-Shockers-Stats-Mod
 // @author       Virojet
@@ -66,6 +66,27 @@
 // @match        *://*.zygote.cafe/*
 // @match        *://*.shellshockers.best/*
 // @match        *://*.eggboy.me/*
+// @match        *://*.algebra.monster/*
+// @match        *://*.combateggs.com/*
+// @match        *://*.deathegg.life/*
+// @match        *://*.eggbattle.com/*
+// @match        *://*.egggames.best/*
+// @match        *://*.eggshock.com/*
+// @match        *://*.eggshock.me/*
+// @match        *://*.eggshock.net/*
+// @match        *://*.eggshooter.best/*
+// @match        *://*.eggshooter.com/*
+// @match        *://*.eggwarfare.com/*
+// @match        *://*.eggwars.io/*
+// @match        *://*.scrambled.best/*
+// @match        *://*.shellgame.me/*
+// @match        *://*.shellplay.live/*
+// @match        *://*.shellshock.guru/*
+// @match        *://*.shellshockers.ca/*
+// @match        *://*.shellshockers.today/*
+// @match        *://*.shellshockers.website/*
+// @match        *://*.shellshockers.wiki/*
+// @match        *://*.yolk.monster/*
 // @require      https://cdnjs.cloudflare.com/ajax/libs/html-to-image/1.11.11/html-to-image.min.js#sha512-7tWCgq9tTYS/QkGVyKrtLpqAoMV9XIUxoou+sPUypsaZx56cYR/qio84fPK9EvJJtKvJEwt7vkn6je5UVzGevw==
 // @grant        none
 // @run-at       document-start
@@ -97,7 +118,7 @@
   "use strict";
   if (window.ssStatsMod) return;   // already running: Tampermonkey and the Mod Menu both started it
 
-  const VERSION = "2.0.4";
+  const VERSION = "2.0.5";
   const TAG = "[Stats Mod]";
   const betterHud = () => !!(window.SSB_VERSION || window.__ssbSettings || window.__ssbOpenHistory);
   if (betterHud()) {
@@ -245,10 +266,11 @@
   })();
 
   /* ---- Tracking ---- */
+  const nullMap = () => Object.create(null);
   const st = {
     matchStartMs: 0, matchEndMs: 0, inMatch: false, hadLock: false,
     gameCode: "", server: "", map: "", mode: "",
-    byName: {}, snapshot: [], everSeenTeams: false, kotcScore: { 1: 0, 2: 0 },
+    byName: nullMap(), _snapMap: nullMap(), snapshot: [], everSeenTeams: false, kotcScore: { 1: 0, 2: 0 },
   };
 
   // The match's connection (wss://…/game/<code>) gives its code, and the server's address its region. The
@@ -344,9 +366,10 @@
     return (p && p.some(x => x && (x.team === 1 || x.team === 2))) || st.everSeenTeams ? "team" : "ffa";
   }
 
-  /* The history (~57 KB for 40 matches) is read once and kept in memory. Writes wait 2 s; edits and forced saves
-     write at once. A write from another tab drops the copy in memory. */
-  let histMem = null, histTimer = 0;
+  /* The history (~57 KB for 40 matches) is read once and kept in memory. Writes wait 2 s and are deferred while
+     pointer-locked so aiming never hitches; edits, lock release, pagehide and forced saves write at once. A write
+     from another tab drops the copy in memory. */
+  let histMem = null, histTimer = 0, histDirty = false;
   function hist() {
     if (!histMem) {
       try { histMem = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"); } catch (e) { histMem = []; }
@@ -358,9 +381,12 @@
     clearTimeout(histTimer);
     histTimer = 0;
     if (!now) {
+      histDirty = true;
+      if (document.pointerLockElement) return;
       histTimer = setTimeout(() => histWrite(true), 2000);
       return;
     }
+    histDirty = false;
     try {
       if (histMem && histMem.length) localStorage.setItem(HISTORY_KEY, JSON.stringify(histMem));
       else localStorage.removeItem(HISTORY_KEY);
@@ -374,11 +400,12 @@
   // Saves the match being played: its session (so a reload in the same match carries on) and its history entry.
   function save(force) {
     try {
-      if (force && histTimer) histWrite(true);
+      if (force && (histTimer || histDirty)) histWrite(true);
       if (!st.matchStartMs) return;
       let sk = 0, sd = 0, sn = 0;
-      for (const k in st.byName) {
+      for (const k of Object.keys(st.byName)) {
         const r = st.byName[k];
+        if (!r) continue;
         sk += r.kills || 0;
         sd += r.deaths || 0;
         sn++;
@@ -400,12 +427,12 @@
         }));
       } else st._sessDue = 1;
       if (!ready) return;
-      const players = st.snapshot.map(p => ({ name: p.name, team: p.team, kills: p.kills, deaths: p.deaths, isMe: p.isMe }));
-      // In play the history entry is refreshed at most every 15 s; the next tick does a skipped one.
-      if (!force && document.pointerLockElement && now - (st._histTs || 0) < 15e3) {
+      // Defer periodic history serialization while pointer-locked; flushed on lock release, pagehide, or forced save.
+      if (!force && document.pointerLockElement) {
         st._histDue = 1;
         return;
       }
+      const players = st.snapshot.map(p => ({ name: p.name, team: p.team, kills: p.kills, deaths: p.deaths, isMe: p.isMe }));
       st._histDue = 0;
       st._histTs = now;
       const list = hist();
@@ -428,19 +455,23 @@
       const s = JSON.parse(localStorage.getItem(SESSION_KEY) || "null");
       if (!s || s.code !== code || !(Date.now() - (s.ts || 0) < 3e5)) return false;
       if (s.map && map && s.map !== map) return false;
-      st.byName = s.byName && typeof s.byName === "object" ? s.byName : {};
-      for (const k of Object.keys(st.byName)) {
-        const r = st.byName[k];
-        if (r) {
-          r._ret = 1;
-          r._q = 0;
+      const byName = nullMap();
+      if (s.byName && typeof s.byName === "object" && !Array.isArray(s.byName)) {
+        for (const k of Object.keys(s.byName)) {
+          const r = s.byName[k];
+          if (r && typeof r === "object") {
+            r._ret = 1;
+            r._q = 0;
+            byName[k] = r;
+          }
         }
       }
+      st.byName = byName;
       st.matchStartMs = s.matchStartMs || Date.now();
       st.kotcScore = s.kotcScore || { 1: 0, 2: 0 };
       st.everSeenTeams = !!s.everSeenTeams;
       st.mode = s.mode || "";
-      st._snapMap = {};
+      st._snapMap = nullMap();
       st._seen = [];
       st._restoreDone = true;
       return true;
@@ -505,7 +536,7 @@
   }
 
   function snap() {
-    if (!st._snapMap) st._snapMap = {};
+    if (!st._snapMap) st._snapMap = nullMap();
     let si = 0;
     st.snapshot = Object.keys(st.byName).map(k => {
       const o = st.byName[k], s = st._snapMap[k] || (st._snapMap[k] = { id: si++ });
@@ -568,8 +599,8 @@
           st.hadLock = false;
           if (changed && !restored) {
             st.matchStartMs = Date.now();
-            st.byName = {};
-            st._snapMap = {};
+            st.byName = nullMap();
+            st._snapMap = nullMap();
             st._seen = [];
             st.everSeenTeams = false;
             st.mode = "";
@@ -606,7 +637,7 @@
     if (!players || !playing) return;
     if (!st.map) st.map = mapName();
     if (!st.server) st.server = serverRegion();
-    if (!st.byName) st.byName = {};
+    if (!st.byName) st.byName = nullMap();
     if (st._seedQ && (locked || Date.now() - st._seedQ > 6e4)) st._seedQ = 0;
 
     // Players seen last time who have left since: the game drops them from its list, but their counters stay as
@@ -1218,8 +1249,8 @@
     save(true);
     const was = new Map((st._seen || []).map(([rec, c]) => [c, rec]));
     const pl = window.players || [];
-    st.byName = {};
-    st._snapMap = {};
+    st.byName = nullMap();
+    st._snapMap = nullMap();
     st.snapshot = [];
     const seen = [];
     for (let i = 0; i < pl.length; i++) {
@@ -1416,8 +1447,13 @@
         return r.text();
       })
       .then(css => {
+        const latin = css.split(/(?=\/\* )/).filter(b => /^\/\* latin \*\//.test(b)).join("");
+        if (latin) css = latin;
         const urls = [...new Set([...css.matchAll(/url\((https:[^)]+)\)/g)].map(m => m[1]))];
-        return Promise.all(urls.map(u => fetch(u).then(r => r.blob()).then(b => new Promise((res, rej) => {
+        return Promise.all(urls.map(u => fetch(u).then(r => {
+          if (!r.ok) throw new Error("font: HTTP " + r.status);
+          return r.blob();
+        }).then(b => new Promise((res, rej) => {
           const fr = new FileReader();
           fr.onload = () => res([u, fr.result]);
           fr.onerror = () => rej(fr.error);
@@ -2101,6 +2137,8 @@
       unwatchBtn();
       tipHide();
     } else {
+      if (st._histDue || st._sessDue) save(true);
+      else if (histDirty) histWrite(true);
       watchBtn();
       injectBtn();
       // Opened while playing, the window didn't take the keyboard. Now that the game has let go, it does, so Esc
@@ -2116,7 +2154,7 @@
     resizeTimer = setTimeout(() => { if (!document.pointerLockElement) injectBtn(); }, 120);
   }
   function onStorage(e) {
-    if ((e.key === HISTORY_KEY || e.key === null) && !histTimer) histMem = null;
+    if ((e.key === HISTORY_KEY || e.key === null) && !histTimer && !histDirty) histMem = null;
     if (e.key === null || e.key === SHOW_KEY || e.key === HOTKEY_KEY || e.key === CODE_KEY) {
       saved = readSettings();
       if (!pending) renderRows();
