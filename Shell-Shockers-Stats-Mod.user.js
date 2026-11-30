@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Shell Shockers Stats Mod
-// @version      2.0.5
+// @version      2.0.6
 // @description  Match History for Shell Shockers: every match's kills, deaths and KDR, a live scoreboard, and pictures to share. Open it from the round button on the home screen or with a key you set in Settings.
 // @namespace    https://github.com/Virojet/Shell-Shockers-Stats-Mod
 // @author       Virojet
@@ -118,7 +118,7 @@
   "use strict";
   if (window.ssStatsMod) return;   // already running: Tampermonkey and the Mod Menu both started it
 
-  const VERSION = "2.0.5";
+  const VERSION = "2.0.6";
   const TAG = "[Stats Mod]";
   const betterHud = () => !!(window.SSB_VERSION || window.__ssbSettings || window.__ssbOpenHistory);
   if (betterHud()) {
@@ -133,12 +133,16 @@
   window.__ssbStatsOnlyInstalled = true;
 
   /* ---- Saved data (the same keys as Better HUD) ---- */
-  const HISTORY_KEY = "tp-statsHistory";       // the last 40 matches
+  const HISTORY_KEY = "tp-statsHistory";       // shared match history (newest first)
+  const LIMIT_KEY = "tp-statsHistoryLimit";    // shared with Better HUD: 0 = unlimited, or 40 / 100 / 250 / 500 / 1000
+  const UNLIMITED_KEY = "tp-statsUnlimited";   // legacy Better HUD flag when tp-statsHistoryLimit is absent
   const SESSION_KEY = "tp-statsSession";       // the match being played, so a reload can pick it up again
   const SHOW_KEY = "tp-showMatchHistory";      // the home screen button (JSON true / false, on when missing)
   const HOTKEY_KEY = "tp-statsHotkey";         // the key, as KeyboardEvent.key ("" = none, missing = \)
   const CODE_KEY = "tp-statsHotkeyCode";       // { key, code }: the physical key it was set with
   const HISTORY_MAX = 40;
+  const HISTORY_LIMITS = new Set([0, 40, 100, 250, 500, 1000]);
+  const HISTORY_KEPT_MAX = 20;
   const DEFAULTS = Object.freeze({ show: true, key: "\\", code: "Backslash" });
 
   const REGIONS = { singapore: "Singapore", uswest: "US West", sydney: "Sydney", uscentral: "US Central", useast: "US East", germany: "Germany", santiago: "Chile" };
@@ -370,9 +374,37 @@
      pointer-locked so aiming never hitches; edits, lock release, pagehide and forced saves write at once. A write
      from another tab drops the copy in memory. */
   let histMem = null, histTimer = 0, histDirty = false;
+  /* Better HUD (6.7+) stores each match's players compactly, as columns: { v: 2, cols: ["name", ...], rows: [[...], ...] }.
+     They are expanded back to plain player objects here, exactly as Better HUD reads them (an empty cell is left out,
+     and no __proto__, constructor or prototype key is ever set), so its history opens here too. This mod writes the
+     plain form, which Better HUD reads unchanged, and exports stay plain JSON and CSV. */
+  const BAD_KEY = new Set(["__proto__", "constructor", "prototype"]);
+  function unpackPlayers(players) {
+    if (Array.isArray(players)) return players;
+    if (!players || typeof players !== "object" || players.v !== 2 || !Array.isArray(players.cols) || !Array.isArray(players.rows)) return [];
+    const { cols, rows } = players, out = [];
+    for (const row of rows) {
+      if (!Array.isArray(row)) continue;
+      const p = {};
+      for (let c = 0, n = Math.min(cols.length, row.length); c < n; c++) {
+        const k = cols[c], v = row[c];
+        if (v === null || v === undefined || typeof k !== "string" || BAD_KEY.has(k)) continue;
+        p[k] = v;
+      }
+      out.push(p);
+    }
+    return out;
+  }
+  function unpackHist(list) {
+    if (!Array.isArray(list)) return [];
+    return list.map(h => h && typeof h === "object" && !Array.isArray(h.players) ? { ...h, players: unpackPlayers(h.players) } : h);
+  }
+  function readHistory() {
+    return unpackHist(JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"));
+  }
   function hist() {
     if (!histMem) {
-      try { histMem = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]"); } catch (e) { histMem = []; }
+      try { histMem = readHistory(); } catch (e) { histMem = []; }
       if (!Array.isArray(histMem)) histMem = [];
     }
     return histMem;
@@ -391,6 +423,34 @@
       if (histMem && histMem.length) localStorage.setItem(HISTORY_KEY, JSON.stringify(histMem));
       else localStorage.removeItem(HISTORY_KEY);
     } catch (e) { warn("Saving the history", e); }
+  }
+  function historyLimit() {
+    try {
+      const raw = localStorage.getItem(LIMIT_KEY);
+      if (raw !== null) {
+        const n = JSON.parse(raw);
+        if (typeof n === "number" && HISTORY_LIMITS.has(n)) return n;
+      } else if (localStorage.getItem(UNLIMITED_KEY) === "true") {
+        return 0;
+      }
+    } catch (e) { /* invalid limit: fall back to default */ }
+    return HISTORY_MAX;
+  }
+  function trimHistory(list, limit = historyLimit()) {
+    if (!limit || !Array.isArray(list)) return;
+    let kept = 0, plain = 0;
+    for (let i = 0; i < list.length; i++) {
+      const h = list[i];
+      if (h && h.kept && kept < HISTORY_KEPT_MAX) {
+        kept++;
+        continue;
+      }
+      if (h && h.kept) delete h.kept;
+      if (++plain > limit) {
+        list.splice(i, 1);
+        i--;
+      }
+    }
   }
   function histSet(list) {
     histMem = Array.isArray(list) ? list : [];
@@ -440,10 +500,14 @@
       const entry = { code, map: st.map, server: st.server, mode: st.mode, startMs: st.matchStartMs, endMs: st.matchEndMs || now, kotc: st.kotcScore, players };
       const i = list.findIndex(h => h && h.code === code && Math.abs((h.startMs || 0) - st.matchStartMs) < 15e3);
       if (i >= 0) {
-        entry.label = list[i].label;
+        const prev = list[i];
+        if (prev.label !== undefined) entry.label = prev.label;
+        if (prev.kept) entry.kept = true;
+        if (prev.no !== undefined) entry.no = prev.no;
+        if (prev.perf !== undefined) entry.perf = prev.perf;
         list[i] = entry;
       } else list.unshift(entry);
-      if (list.length > HISTORY_MAX) list.splice(HISTORY_MAX);
+      trimHistory(list);
       histWrite(!!force);
     } catch (e) { warn("Saving the match", e); }
   }
@@ -727,14 +791,13 @@
      open its keys stay inside it, so Esc doesn't also close the game's settings and typing can't trigger keys.
      Nothing opens mid-match (pointer locked): the dialog answers as cancelled. */
   const UI_CSS = `
-    #ssb-stats-overlay, #ssb-dialog-overlay, #ssb-toast-stack { --ssb-ink:#0C576F; --ssb-blue:#0E7697; --ssb-panel:#8ED9E8; --ssb-orange:#FF981F; --ssb-red:#d82727; --ssb-muted:#216a80; --ssb-focus:#a34d00; }
     #ssb-dialog-overlay { position:fixed; inset:0; z-index:2147483647; display:flex; align-items:center; justify-content:center; padding:18px; box-sizing:border-box; background:rgba(7,39,52,0.55); backdrop-filter:blur(2px); font-family:"Nunito",system-ui,sans-serif; }
-    #ssb-dialog-panel { width:min(470px,100%); box-sizing:border-box; padding:16px 22px 20px; border:4px solid var(--ssb-ink); border-radius:10.5px; background:linear-gradient(#1192bc,#3ea2c7 30%,#5bb2d2 55%,#75c3de 78%,#8dd3ea); box-shadow:0 18px 42px rgba(0,0,0,0.36); text-align:center; animation:ssb-pop-in 0.14s ease; }
+    #ssb-dialog-panel { width:min(470px,100%); box-sizing:border-box; padding:16px 22px 20px; border:4px solid var(--ssb-ink, #0C576F); border-radius:10.5px; background:linear-gradient(#1192bc,#3ea2c7 30%,#5bb2d2 55%,#75c3de 78%,#8dd3ea); box-shadow:0 18px 42px rgba(0,0,0,0.36); text-align:center; animation:ssb-pop-in 0.14s ease; }
     #ssb-dialog-panel * { box-sizing:border-box; font-size:inherit; letter-spacing:normal; }
     #ssb-dialog-panel .ssb-dlg-title { margin:0 0 12px; font-family:"Sigmar One",sans-serif; font-weight:normal; font-size:26px; line-height:1.15; color:#fff; text-transform:uppercase; text-shadow:rgba(11,147,189,0.9) 3px 3px 0; }
     #ssb-dialog-panel .ssb-dlg-text { margin:0 0 14px; font-size:16px; font-weight:800; line-height:1.35; color:#fff; text-shadow:rgba(0,0,0,0.3) 1px 1px 0; white-space:pre-line; overflow-wrap:anywhere; }
-    #ssb-dialog-panel .ssb-dlg-input { display:block; width:100%; height:42px; margin:0; padding:0 12px; border:3px solid var(--ssb-ink); border-radius:8px; background:#fff; color:var(--ssb-ink); font-family:"Nunito",system-ui,sans-serif; font-size:17px; font-weight:800; text-align:left; outline:none; }
-    #ssb-dialog-panel .ssb-dlg-input:focus { border-color:var(--ssb-orange); }
+    #ssb-dialog-panel .ssb-dlg-input { display:block; width:100%; height:42px; margin:0; padding:0 12px; border:3px solid var(--ssb-ink, #0C576F); border-radius:8px; background:var(--ssb-surface, var(--ssb-panel, #fff)); color:var(--ssb-ink, #0C576F); font-family:"Nunito",system-ui,sans-serif; font-size:17px; font-weight:800; text-align:left; outline:none; }
+    #ssb-dialog-panel .ssb-dlg-input:focus { border-color:var(--ssb-orange, #FF981F); }
     #ssb-dialog-panel .ssb-dlg-err:not(:empty) { display:inline-block; margin-top:8px; padding:4px 10px; border-radius:6px; background:#e81616; color:#fff; font-size:14px; font-weight:800; box-shadow:inset 0 -2px 0 rgba(0,0,0,0.18); }
     #ssb-dialog-panel .ssb-dlg-foot { display:flex; flex-wrap:wrap; justify-content:center; gap:12px; margin-top:18px; }
     #ssb-dialog-panel .ssb-dlg-btn { min-width:120px; height:44px; margin:0; padding:0 20px; border:4px solid var(--b); border-radius:8.4px; background:var(--c); color:#fff; font-family:"Nunito",system-ui,sans-serif; font-size:18px; font-weight:800; cursor:pointer; text-shadow:rgba(0,0,0,0.3) 2px 2px 0; box-shadow:rgba(11,147,189,0.5) 3.4px 3.4px 0 0, var(--i1) -2.1px -3.2px 2.1px 0 inset, var(--i2) 0 3.2px 4.2px 0 inset; transition:filter 0.1s, transform 0.1s; }
@@ -743,12 +806,12 @@
     #ssb-dialog-panel .ssb-dlg-btn:focus-visible { outline:3px solid #fff; outline-offset:2px; }
     #ssb-dialog-panel .ssb-dlg-green { --c:#13ba65; --b:#046306; --i1:#0e8c4c; --i2:#87ddbb; }
     #ssb-dialog-panel .ssb-dlg-red { --c:#e81616; --b:#881a1a; --i1:#d11414; --i2:#e29092; }
-    #ssb-dialog-panel .ssb-dlg-blue { --c:#0b93bd; --b:var(--ssb-ink); --i1:#086e8d; --i2:#00ade6; }
+    #ssb-dialog-panel .ssb-dlg-blue { --c:#0b93bd; --b:var(--ssb-ink, #0C576F); --i1:#086e8d; --i2:#00ade6; }
     #ssb-toast-stack { position:fixed; top:14px; left:0; right:0; z-index:2147483647; display:flex; flex-direction:column; align-items:center; gap:8px; pointer-events:none; font-family:"Nunito",system-ui,sans-serif; }
     #ssb-toast-stack * { font-size:inherit; letter-spacing:normal; }
-    #ssb-toast-stack .ssb-toast { pointer-events:auto; cursor:pointer; max-width:min(540px,92vw); box-sizing:border-box; padding:10px 16px; border:3px solid var(--ssb-blue); border-radius:10px; background:var(--ssb-panel); color:var(--ssb-ink); font-size:15px; font-weight:800; line-height:1.3; text-align:center; white-space:pre-line; box-shadow:0 8px 22px rgba(0,0,0,0.3); animation:ssb-toast-in 0.16s ease; transition:opacity 0.2s; }
+    #ssb-toast-stack .ssb-toast { pointer-events:auto; cursor:pointer; max-width:min(540px,92vw); box-sizing:border-box; padding:10px 16px; border:3px solid var(--ssb-blue, #0E7697); border-radius:10px; background:var(--ssb-panel, #8ED9E8); color:var(--ssb-ink, #0C576F); font-size:15px; font-weight:800; line-height:1.3; text-align:center; white-space:pre-line; box-shadow:0 8px 22px rgba(0,0,0,0.3); animation:ssb-toast-in 0.16s ease; transition:opacity 0.2s; }
     #ssb-toast-stack .ssb-toast-success .ssb-toast-text::before { content:"\\2713"; display:inline-block; width:20px; height:20px; margin-right:8px; border-radius:50%; background:#13ba65; color:#fff; font-size:13px; line-height:20px; text-align:center; vertical-align:1px; }
-    #ssb-toast-stack .ssb-toast-error { background:#ffe1e1; border-color:var(--ssb-red); color:#8a1414; }
+    #ssb-toast-stack .ssb-toast-error { background:#ffe1e1; border-color:var(--ssb-red, #d82727); color:#8a1414; }
     #ssb-toast-stack .ssb-toast-out { opacity:0; }
     @keyframes ssb-pop-in { from { opacity:0; transform:scale(0.96); } to { opacity:1; transform:none; } }
     @keyframes ssb-toast-in { from { opacity:0; transform:translateY(-8px); } to { opacity:1; transform:none; } }
@@ -982,6 +1045,7 @@
   const ICONS = {
     back: '<path d="M19 12H5M12 19l-7-7 7-7"/>',
     copy: '<rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>',
+    copytext: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h4"/>',
     download: '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3"/>',
     reset: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
     close: '<path d="M18 6L6 18M6 6l12 12"/>',
@@ -998,7 +1062,7 @@
 
   const view = { filter: { mode: "", map: "" }, top: 0, key: null, retFocus: null, tick: 0, busy: false };
 
-  function wire(ov, name, label, focus) {
+  function wire(ov, name, label, focus, match) {
     showOverlay(ov, label, focus);
     const on = (sel, fn) => {
       const b = ov.querySelector(sel);
@@ -1014,6 +1078,7 @@
       openHistory(name === "live" ? ".ssb-hr-live" : k ? rowSel(k[0], k[1]) : null, view.top);
     });
     on('[data-act="copy"]', copyImage);
+    on('[data-act="copytext"]', () => copyMatchText(name === "live" ? liveMatchObj() : match, name === "live"));
     on('[data-act="download"]', downloadImage);
   }
   const rowSel = (code, start) => '.ssb-hist-row[data-code="' + CSS.escape(code) + '"][data-start="' + CSS.escape(start) + '"]';
@@ -1148,8 +1213,8 @@
       [esc(st.gameCode || "Live Match"), on && when(st.matchStartMs, true), on && dateStr(st.matchStartMs)],
       [esc(st.map || ""), st.server && esc(regionName(st.server)), esc(modeName(mode)), on && `<span class="ssb-dur">${liveDur()}</span>`]);
     ov.innerHTML = shell("live",
-      iconBtn("backhist", "Match History") + iconBtn("copy", "Copy Image") + iconBtn("download", "Download") +
-      iconBtn("reset", "Reset Live Stats", "ssb-danger") + iconBtn("close", "Close", "ssb-danger"),
+      iconBtn("backhist", "Match History") + iconBtn("copy", "Copy Image") + iconBtn("copytext", "Copy as Text") +
+      iconBtn("download", "Download") + iconBtn("reset", "Reset Live Stats", "ssb-danger") + iconBtn("close", "Close", "ssb-danger"),
       teamsHtml(st.snapshot, mode, "No player data yet. Join a match and the scoreboard shows up here.", st.kotcScore), chips);
     wire(ov, "live", "Live match", focus);
     ov.querySelector('[data-act="reset"]').onclick = resetLive;
@@ -1293,8 +1358,10 @@
       sd += +m.deaths || 0;
     }
     const part = shown.length !== all.length, games = n => n + " " + (n === 1 ? "game" : "games");
+    const lim = historyLimit();
+    const limitText = lim ? "last " + lim + " kept" : "all kept";
     const chips = `<span class="ssb-head-name">Match History</span>` + (all.length
-      ? chipsHtml([], [part ? shown.length + " of " + all.length + " games" : games(all.length) + " &middot; last " + HISTORY_MAX + " kept", sk + " / " + sd]) +
+      ? chipsHtml([], [part ? shown.length + " of " + all.length + " games" : games(all.length) + " &middot; " + limitText, sk + " / " + sd]) +
         `<span class="ssb-chip ssb-chip-strong">KDR ${kdr(sk, sd)}</span>`
       : "");
     const modes = [...new Set([...all.map(h => h.mode), live && lMode].filter(Boolean).map(String))];
@@ -1312,7 +1379,10 @@
       ? `<div class="ssb-filters">${ddHtml("mode", "All modes", flt.mode, modes, modeName)}${ddHtml("map", "All maps", flt.map, maps)}<span class="ssb-fx"><button type="button" class="ssb-btn ssb-sm" data-act="exjson" data-tooltip="Download the matches shown as JSON">JSON</button><button type="button" class="ssb-btn ssb-sm" data-act="excsv" data-tooltip="Download the matches shown as a spreadsheet (CSV)">CSV</button></span></div>`
       : "") + (all.length || showLive ? `<div class="ssb-colhd" aria-hidden="true"><span>Match</span><span>Played</span><span>K / D</span></div>` : "") +
       `<div class="ssb-hist-list">${rows}</div>`;
-    ov.innerHTML = shell("hist", (all.length ? iconBtn("clearhist", "Clear History", "ssb-danger") : "") + iconBtn("close", "Close", "ssb-danger"), body, chips);
+    const importControl = '<button type="button" class="ssb-btn ssb-sm" data-act="imjson">Import JSON</button>' +
+      '<input type="file" accept=".json,application/json" data-stats-import-file hidden>';
+    ov.innerHTML = shell("hist", importControl +
+      (all.length ? iconBtn("clearhist", "Clear History", "ssb-danger") : "") + iconBtn("close", "Close", "ssb-danger"), body, chips);
     const list = ov.querySelector(".ssb-hist-list"), keep = () => list && list.isConnected ? list.scrollTop : 0;
     const on = (sel, fn) => {
       const b = ov.querySelector(sel);
@@ -1320,6 +1390,7 @@
     };
     if (top && list) list.scrollTop = top;
     wire(ov, "hist", "Match history", focus);
+    wireHistoryImport(ov, keep);
     on('[data-act="clearhist"]', async () => {
       if (await confirmBox({ title: "Clear History", text: "Delete every match in your saved history?", ok: "Clear", danger: true })) {
         histSet([]);
@@ -1413,6 +1484,96 @@
       toast("Couldn't export the history: " + e.message, { type: "error" });
     }
   }
+  function parseHistoryImport(text) {
+    let raw;
+    try {
+      raw = JSON.parse(text.replace(/^\uFEFF/, ""), (key, value) => BAD_KEY.has(key) ? undefined : value);
+    } catch {
+      throw Error("Choose a valid match history JSON export.");
+    }
+    if (!Array.isArray(raw)) throw Error("Choose a match history JSON export.");
+    const optionalText = value => value == null || typeof value === "string";
+    const optionalNumber = value => value == null || Number.isFinite(value);
+    const entries = unpackHist(raw).filter(h => {
+      if (!h || typeof h.code !== "string" || !h.code || !Number.isFinite(h.startMs) ||
+          h.startMs <= 0 || Number.isNaN(new Date(h.startMs).getTime())) return false;
+      if (!optionalNumber(h.endMs) || (h.endMs && h.endMs < h.startMs)) return false;
+      if (!["label", "map", "mode", "server"].every(key => optionalText(h[key]))) return false;
+      if (h.kotc && ![1, 2].every(team => optionalNumber(h.kotc[team]))) return false;
+      return h.players.every(p => p == null || (typeof p === "object" && !Array.isArray(p) &&
+        optionalText(p.name) && optionalNumber(p.kills) && optionalNumber(p.deaths)));
+    });
+    return { entries, invalid: raw.length - entries.length };
+  }
+
+  function mergeHistoryImport(history, entries) {
+    const matches = history.slice(), startsByCode = new Map();
+    const remember = h => {
+      if (!startsByCode.has(h.code)) startsByCode.set(h.code, []);
+      startsByCode.get(h.code).push(h.startMs);
+    };
+    for (const h of history) if (h && Number.isFinite(h.startMs)) remember(h);
+    let added = 0;
+    for (const h of entries) {
+      const starts = startsByCode.get(h.code);
+      if (starts && starts.some(start => Math.abs(start - h.startMs) < 15e3)) continue;
+      matches.push(h);
+      remember(h);
+      added++;
+    }
+    if (added) {
+      const start = h => Number.isFinite(h?.startMs) ? h.startMs : 0;
+      matches.sort((a, b) => start(b) - start(a));
+    }
+    return { matches, added };
+  }
+
+  function wireHistoryImport(ov, keep) {
+    const selector = '[data-act="imjson"]';
+    const button = ov.querySelector(selector), input = ov.querySelector("[data-stats-import-file]");
+    button.onclick = () => input.click();
+    input.onchange = async () => {
+      const file = input.files?.[0];
+      input.value = "";
+      if (!file || button.disabled) return;
+      button.disabled = true;
+      try {
+        const parsed = parseHistoryImport(await file.text());
+        if (!input.isConnected || !running) return;
+        // Keep pending live stats. Otherwise read the latest shared history before adding the file.
+        const merge = () => mergeHistoryImport(histDirty ? hist() : readHistory(), parsed.entries);
+        let result = merge();
+        const lim = historyLimit();
+        if (result.added && lim > 0 && result.matches.length > lim) {
+          const confirmed = await confirmBox({ title: "Import Match History",
+            text: "Add " + result.added + " matches? Stats Mod keeps the newest " + lim + " when it next saves a match.",
+            ok: "Import" });
+          if (!confirmed || !input.isConnected || !running) return;
+          // Recheck after the dialog in case a match was saved in the meantime.
+          result = merge();
+        }
+        if (!result.added) {
+          toast("No new valid matches found.");
+          return;
+        }
+        // Change the cached copy only after storage succeeds.
+        localStorage.setItem(HISTORY_KEY, JSON.stringify(result.matches));
+        histMem = result.matches;
+        clearTimeout(histTimer);
+        histTimer = 0;
+        histDirty = false;
+        const skipped = parsed.entries.length + parsed.invalid - result.added;
+        openHistory(selector, keep());
+        toast("Imported " + result.added + (result.added === 1 ? " match." : " matches.") +
+          (skipped ? " Skipped " + skipped + " duplicate or invalid entries." : ""), { type: "success" });
+      } catch (err) {
+        toast("Couldn't import match history. " + err.message, { type: "error" });
+      } finally {
+        button.disabled = false;
+      }
+    };
+  }
+
   function saveFile(blob, name) {
     const a = el("a");
     a.href = URL.createObjectURL(blob);
@@ -1430,9 +1591,165 @@
       [esc(h.label || h.code || "Match"), h.label && h.code && esc(h.code), h.startMs && when(h.startMs, true), h.startMs && dateStr(h.startMs)],
       [esc(h.map || ""), h.server && esc(regionName(h.server)), esc(modeName(mode)), esc(matchLen(h))]);
     ov.innerHTML = shell("match",
-      iconBtn("backhist", "Match History") + iconBtn("copy", "Copy Image") + iconBtn("download", "Download") + iconBtn("close", "Close", "ssb-danger"),
+      iconBtn("backhist", "Match History") + iconBtn("copy", "Copy Image") + iconBtn("copytext", "Copy as Text") +
+      iconBtn("download", "Download") + iconBtn("close", "Close", "ssb-danger"),
       teamsHtml(h.players, mode, "No player data was saved for this match.", h.kotc || { 1: 0, 2: 0 }), chips);
-    wire(ov, "match", "Match details", '[data-act="backhist"]');
+    wire(ov, "match", "Match details", '[data-act="backhist"]', h);
+  }
+
+  /* ---- Copy as Text (Discord-safe, <= 2,000 chars per message) ---- */
+  let copySplit = null;
+  function liveMatchObj() {
+    const code = st.gameCode || "";
+    const savedRow = code && hist().find(h => h && h.code === code && Math.abs((h.startMs || 0) - (st.matchStartMs || 0)) < 15e3);
+    return {
+      code,
+      label: savedRow && savedRow.label,
+      startMs: st.matchStartMs,
+      mode: st.mode || modeNow(),
+      map: st.map,
+      server: st.server,
+      players: st.snapshot || [],
+      kotc: st.kotcScore,
+    };
+  }
+  function matchTextParts(h, live) {
+    if (!h) return [""];
+    const DISCORD_MAX = 2000;
+    const mode = h.mode || "ffa";
+    const plain = v => String(v == null ? "" : v).replace(/[`\r\n\t]/g, " ").replace(/\s+/g, " ").trim();
+    const md = v => plain(v).replace(/([\\*_~|>#-])/g, "\\$1");
+    const len = v => [...v].length;
+    const cut = (v, n) => len(v) > n ? [...v].slice(0, n - 1).join("") + "…" : v;
+    const time = live ? (h.startMs ? liveDur() : "") : matchLen(h);
+    const facts = [h.map && plain(h.map), h.server && plain(regionName(h.server)), modeName(mode), h.startMs && when(h.startMs), time].filter(Boolean);
+    const t = { 1: [], 2: [], 0: [] };
+    for (const p of h.players || []) {
+      if (p && typeof p === "object") t[mode !== "ffa" && (p.team === 1 || p.team === 2) ? p.team : 0].push(p);
+    }
+    for (const a of Object.values(t)) a.sort((x, y) => (+y.kills || 0) - (+x.kills || 0) || (+x.deaths || 0) - (+y.deaths || 0));
+    const both = t[1].length || t[2].length;
+    const groups = (both ? [["Blue Team", t[1], 1], ["Red Team", t[2], 2]] : [])
+      .concat(t[0].length ? [[both ? "Other Players" : "Players", t[0], 0]] : []);
+    const score = h.kotc || {};
+    const roomCode = h.code && !/^local-\d+$/.test(h.code) ? h.code : "";
+    const titleBase = "**" + md(h.label || roomCode || (live ? "Live Match" : "Match")) + "**";
+    const factsTail = facts.length ? " · " + facts.map(md).join(" · ") : "";
+    const buildBlock = ([name, list, team], nameCap, startRank) => {
+      const head = ["#", "Player", "K", "D", "KDR"];
+      const rows = list.map((p, i) => [
+        String((startRank || 0) + i + 1),
+        cut(plain(p.name || "Player"), nameCap) + (p.isMe ? " (me)" : ""),
+        String(+p.kills || 0),
+        String(+p.deaths || 0),
+        kdr(p.kills, p.deaths),
+      ]);
+      const w = head.map((c, i) => Math.max(len(c), ...rows.map(r => len(r[i]))));
+      const line = r => r.map((c, i) => i === 1 ? c + " ".repeat(w[i] - len(c)) : " ".repeat(w[i] - len(c)) + c).join("  ").replace(/\s+$/, "");
+      const info = [name, list.length + (list.length === 1 ? " player" : " players")]
+        .concat(mode === "king" && team ? ["Score " + (+score[team] || 0)] : []).join(" · ");
+      return [info].concat(list.length ? [line(head)].concat(rows.map(line)) : ["No players"]).join("\n");
+    };
+    const render = (gs, nameCap, partTag) => {
+      const blocks = gs.map(g => buildBlock(g, nameCap, g[3] || 0));
+      return titleBase + (partTag ? " (" + partTag + ")" : "") + factsTail +
+        "\n```\n" + (blocks.join("\n\n") || "No player data.") + "\n```";
+    };
+    let s = render(groups, 20, "");
+    if (len(s) <= DISCORD_MAX) return [s];
+    s = render(groups, 14, "");
+    if (len(s) <= DISCORD_MAX) return [s];
+    const chunks = groups.length > 1 ? [[groups[0]], groups.slice(1)] : [groups];
+    const fitChunk = (gs, idx, total) => {
+      const tag = "Part " + idx + "/" + total;
+      for (const cap of [20, 14, 10]) {
+        const out = render(gs, cap, tag);
+        if (len(out) <= DISCORD_MAX) return [out];
+      }
+      const pieces = [];
+      for (const [name, list, team] of gs) {
+        let offset = 0;
+        while (offset < list.length) {
+          let take = list.length - offset;
+          while (take > 1 && len(render([[name, list.slice(offset, offset + take), team, offset]], 14, "Part 99/99")) > DISCORD_MAX) {
+            take = Math.max(1, Math.floor(take * 0.75));
+          }
+          pieces.push([[name, list.slice(offset, offset + take), team, offset]]);
+          offset += take;
+        }
+      }
+      return pieces;
+    };
+    const rawParts = [];
+    let retag = false;
+    for (let i = 0; i < chunks.length; i++) {
+      const fitted = fitChunk(chunks[i], i + 1, chunks.length);
+      if (fitted.length === 1 && typeof fitted[0] === "string") rawParts.push(fitted[0]);
+      else {
+        retag = true;
+        fitted.forEach(p => rawParts.push(p));
+      }
+    }
+    if (!retag) return rawParts;
+    const total = rawParts.length;
+    return rawParts.map((p, i) => typeof p === "string"
+      ? p.replace(/\(Part \d+\/\d+\)/, "(Part " + (i + 1) + "/" + total + ")")
+      : render(p, 14, "Part " + (i + 1) + "/" + total));
+  }
+  function copyText(text, okMsg) {
+    const done = () => {
+      sound("ui_click");
+      toast(okMsg || "Copied to clipboard.", { type: "success" });
+    };
+    const fail = () => toast("Couldn't copy text to clipboard.", { type: "error" });
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      navigator.clipboard.writeText(text).then(done, () => {
+        try {
+          const ta = el("textarea");
+          ta.value = text;
+          ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+          document.body.appendChild(ta);
+          ta.select();
+          const ok = document.execCommand("copy");
+          ta.remove();
+          if (ok) done(); else fail();
+        } catch { fail(); }
+      });
+      return;
+    }
+    try {
+      const ta = el("textarea");
+      ta.value = text;
+      ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      ta.remove();
+      if (ok) done(); else fail();
+    } catch { fail(); }
+  }
+  function copyMatchText(src, live) {
+    if (!src) return;
+    const key = (live ? "live:" : "match:") + (src.code || "") + ":" + (src.startMs || 0);
+    const now = Date.now();
+    if (!copySplit || copySplit.key !== key || now - copySplit.at > 6e4 || copySplit.next >= copySplit.parts.length) {
+      const parts = matchTextParts(src, live);
+      if (parts.length <= 1) {
+        copySplit = null;
+        copyText(parts[0] || "", "Match copied as text.");
+        return;
+      }
+      copySplit = { key, parts, next: 1, at: now };
+      copyText(parts[0], "Copied part 1 of " + parts.length + " — click Copy as Text again for part 2.");
+      return;
+    }
+    const i = copySplit.next, n = copySplit.parts.length, text = copySplit.parts[i];
+    copySplit.next = i + 1;
+    copySplit.at = now;
+    if (copySplit.next >= n) copySplit = null;
+    copyText(text, i + 1 < n
+      ? "Copied part " + (i + 1) + " of " + n + " — click Copy as Text again for part " + (i + 2) + "."
+      : "Copied part " + n + " of " + n + ".");
   }
 
   /* ---- Pictures: Copy Image and Download ----
@@ -1543,7 +1860,7 @@
     /* The game gives every element font-size:1.95vh; inside the window only these sizes count. */
     #ssb-stats-panel * { box-sizing:border-box; font-size:inherit; letter-spacing:normal !important; word-spacing:normal !important; }
     #ssb-stats-panel:focus { outline:none; }
-    #ssb-stats-panel :is(button, [tabindex="0"]):focus-visible { outline:3px solid var(--ssb-focus, #0C576F); outline-offset:2px; }
+    #ssb-stats-panel :is(button, [tabindex="0"]):focus-visible { outline:3px solid var(--ssb-focus, #a34d00); outline-offset:2px; }
     #ssb-stats-panel :is(.ssb-btn, .ssb-link, .ssb-dd-btn) { margin:0; font-family:inherit; line-height:1.2; text-transform:none; text-shadow:none; cursor:pointer; }
     #ssb-stats-panel.ssb-in { animation:ssb-st-in 0.2s ease-out both; }
     @keyframes ssb-st-in { from { opacity:0; transform:translateY(8px) scale(0.985); } to { opacity:1; transform:none; } }
@@ -1683,7 +2000,7 @@
 
   /* ---- Tooltips for the button and the window's buttons ---- */
   const TIP_TARGETS = "#ssb-history-btn, #ssb-stats-overlay [data-tooltip]";
-  const TIP_CSS = `#ssm-tooltip { position:fixed; left:0; top:0; z-index:2147483647; display:none; box-sizing:border-box; max-width:min(calc(250px * var(--ssm-ui-scale, 1)), calc(100vw - 24px)); padding:calc(8px * var(--ssm-ui-scale, 1)) calc(12px * var(--ssm-ui-scale, 1)); border:calc(2px * var(--ssm-ui-scale, 1)) solid #2db8d4; border-radius:calc(8px * var(--ssm-ui-scale, 1)); background:#fff; color:#0C576F; font-family:"Nunito",system-ui,sans-serif; font-size:calc(13px * var(--ssm-ui-scale, 1)); font-weight:700; line-height:1.3; letter-spacing:normal; text-transform:none; overflow-wrap:anywhere; box-shadow:0 4px 15px rgba(0,0,0,0.25); pointer-events:none; opacity:0; transition:opacity 0.12s cubic-bezier(0.4,0,0.2,1); }
+  const TIP_CSS = `#ssm-tooltip { position:fixed; left:0; top:0; z-index:2147483647; display:none; box-sizing:border-box; max-width:min(calc(250px * var(--ssm-ui-scale, 1)), calc(100vw - 24px)); padding:calc(8px * var(--ssm-ui-scale, 1)) calc(12px * var(--ssm-ui-scale, 1)); border:calc(2px * var(--ssm-ui-scale, 1)) solid var(--ssb-blue-hi, #2db8d4); border-radius:calc(8px * var(--ssm-ui-scale, 1)); background:var(--ssb-tooltip-bg, var(--ssb-panel, #fff)); color:var(--ssb-ink, #0C576F); font-family:"Nunito",system-ui,sans-serif; font-size:calc(13px * var(--ssm-ui-scale, 1)); font-weight:700; line-height:1.3; letter-spacing:normal; text-transform:none; overflow-wrap:anywhere; box-shadow:0 4px 15px rgba(0,0,0,0.25); pointer-events:none; opacity:0; transition:opacity 0.12s cubic-bezier(0.4,0,0.2,1); }
     @media (prefers-reduced-motion: reduce) { #ssm-tooltip { transition:none; } }`;
   let tip = null;
   function tipShow(t) {
