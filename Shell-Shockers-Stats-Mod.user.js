@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Shell Shockers Stats Mod
-// @version      2.0.6
+// @version      2.0.7
 // @description  Match History for Shell Shockers: every match's kills, deaths and KDR, a live scoreboard, and pictures to share. Open it from the round button on the home screen or with a key you set in Settings.
 // @namespace    https://github.com/Virojet/Shell-Shockers-Stats-Mod
 // @author       Virojet
@@ -118,7 +118,7 @@
   "use strict";
   if (window.ssStatsMod) return;   // already running: Tampermonkey and the Mod Menu both started it
 
-  const VERSION = "2.0.6";
+  const VERSION = "2.0.7";
   const TAG = "[Stats Mod]";
   const betterHud = () => !!(window.SSB_VERSION || window.__ssbSettings || window.__ssbOpenHistory);
   if (betterHud()) {
@@ -163,7 +163,28 @@
   const warned = new Set();
   // Each kind of problem is reported once, so a game update can't flood the console.
   const warn = (what, err) => { if (!warned.has(what)) { warned.add(what); console.warn(TAG + " " + what + ":", err); } };
-  const sound = name => { try { window.BAWK?.play?.(name); } catch (e) { /* the game's sounds aren't ready yet */ } };
+  // A sound the game hasn't loaded is skipped. After a tab switch or an audio-device change the browser suspends (or
+  // "interrupts") the game's AudioContext and a clip started then is lost, so the context is woken first and the
+  // sound plays once it runs: unless that took over 400 ms, or a newer sound was asked for meanwhile (no stacking).
+  let soundGen = 0;
+  const sound = name => {
+    try {
+      const b = window.BAWK;
+      if (!b?.sounds?.[name] || typeof b.play !== "function") return;
+      const gen = ++soundGen, ctx = b.audioCtx;
+      if (ctx && (ctx.state === "suspended" || ctx.state === "interrupted")) {
+        const at = performance.now(), waits = [];
+        try { if (typeof b.resume === "function") waits.push(b.resume()); } catch (e) { /* ctx.resume still runs */ }
+        try { if (typeof ctx.resume === "function") waits.push(ctx.resume()); } catch (e) { /* nothing more to try */ }
+        Promise.all(waits.map(w => Promise.resolve(w).catch(() => {}))).then(() => {
+          if (gen !== soundGen || ctx.state !== "running" || performance.now() - at > 400) return;
+          try { b.play(name); } catch (e) { /* not ready */ }
+        });
+        return;
+      }
+      b.play(name);
+    } catch (e) { /* the game's sounds aren't ready yet */ }
+  };
   const vue = () => { const a = window.vueApp; return (a && (a.$data || a)) || {}; };
   function el(tag, cls, text) {
     const e = document.createElement(tag);
@@ -790,11 +811,30 @@
      confirm / prompt return Promises. Enter confirms; Esc or a click on the backdrop cancels. While a dialog is
      open its keys stay inside it, so Esc doesn't also close the game's settings and typing can't trigger keys.
      Nothing opens mid-match (pointer locked): the dialog answers as cancelled. */
-  const UI_CSS = `
+  /* Theme colours. Better HUD and the themes (Cherry Blossom, Fuji Dark, Fuji Dusk, Gojo, ...) set --ssb-* colours on
+     <html>; the window and dialogs take theirs from them. The --ssm-* helpers are worked out from --ssb-panel the way
+     Better HUD does it, and only exist when something set it: with no theme they stay unset, so every colour falls
+     back to the game's own sky blue, exactly as before. Blossom V4's own "html #ssb-stats-panel" rules still win. */
+  const SSM_THEME_TOKENS = `
+    #ssb-dialog-panel, #ssb-stats-panel {
+      --ssm-head: oklab(from var(--ssb-panel) max(0.16, calc(l - 0.06 - clamp(0, (l - 0.5) * 100, 1) * 0.16)) calc(a * (1 + clamp(0, (l - 0.5) * 100, 1) * 0.28)) calc(b * (1 + clamp(0, (l - 0.5) * 100, 1) * 0.5)));
+      --ssm-bg: var(--ssb-dialog-bg, linear-gradient(var(--ssm-head), color-mix(in srgb, var(--ssm-head) 35%, var(--ssb-panel)) 45%, var(--ssb-panel)));
+      --ssm-surface: var(--ssb-surface, oklab(from var(--ssb-panel) calc(l + 0.06 + clamp(0, (l - 0.5) * 100, 1) * (1 - l)) calc(a * clamp(0, (0.5 - l) * 100, 1)) calc(b * clamp(0, (0.5 - l) * 100, 1))));
+      --ssm-surface-hi: var(--ssb-surface-hi, oklab(from var(--ssb-panel) calc(l + 0.11 + clamp(0, (l - 0.5) * 100, 1) * (0.985 - l)) calc(a * (0.14 + 0.86 * clamp(0, (0.5 - l) * 100, 1))) calc(b * (0.14 + 0.86 * clamp(0, (0.5 - l) * 100, 1)))));
+      --ssm-glass: var(--ssb-glass, oklab(from var(--ssb-panel) calc(l + 0.05 + clamp(0, (l - 0.5) * 100, 1) * (1 - l)) calc(a * clamp(0, (0.5 - l) * 100, 1)) calc(b * clamp(0, (0.5 - l) * 100, 1)) / calc(0.24 + 0.54 * clamp(0, (0.5 - l) * 100, 1))));
+      --ssm-glass-hi: var(--ssb-glass-hi, oklab(from var(--ssb-panel) calc(l + 0.10 + clamp(0, (l - 0.5) * 100, 1) * (1 - l)) calc(a * clamp(0, (0.5 - l) * 100, 1)) calc(b * clamp(0, (0.5 - l) * 100, 1)) / calc(0.42 + 0.44 * clamp(0, (0.5 - l) * 100, 1))));
+      --ssm-glass-edge: var(--ssb-glass-edge, oklab(from var(--ssb-panel) calc(0.62 + clamp(0, (l - 0.5) * 100, 1) * 0.38) calc(a * clamp(0, (0.5 - l) * 100, 1)) calc(b * clamp(0, (0.5 - l) * 100, 1)) / calc(0.22 + 0.28 * clamp(0, (0.5 - l) * 100, 1))));
+      --ssm-shadow: var(--ssb-dlg-shadow, color-mix(in srgb, var(--ssm-head) 90%, transparent));
+      --ssm-btn: var(--ssb-dlg-blue, var(--ssb-btn-primary, oklab(from var(--ssb-panel) max(0.24, calc(l - 0.02 - clamp(0, (l - 0.5) * 100, 1) * 0.29)) calc(a * (1 + clamp(0, (l - 0.5) * 100, 1) * 0.08)) calc(b * (1 + clamp(0, (l - 0.5) * 100, 1) * 0.35)))));
+      --ssm-btn-i1: color-mix(in srgb, var(--ssm-btn) 74%, #000);
+      --ssm-btn-i2: color-mix(in srgb, var(--ssm-btn) 72%, #fff);
+    }
+  `;
+  const UI_CSS = `${SSM_THEME_TOKENS}
     #ssb-dialog-overlay { position:fixed; inset:0; z-index:2147483647; display:flex; align-items:center; justify-content:center; padding:18px; box-sizing:border-box; background:rgba(7,39,52,0.55); backdrop-filter:blur(2px); font-family:"Nunito",system-ui,sans-serif; }
-    #ssb-dialog-panel { width:min(470px,100%); box-sizing:border-box; padding:16px 22px 20px; border:4px solid var(--ssb-ink, #0C576F); border-radius:10.5px; background:linear-gradient(#1192bc,#3ea2c7 30%,#5bb2d2 55%,#75c3de 78%,#8dd3ea); box-shadow:0 18px 42px rgba(0,0,0,0.36); text-align:center; animation:ssb-pop-in 0.14s ease; }
+    #ssb-dialog-panel { width:min(470px,100%); box-sizing:border-box; padding:16px 22px 20px; border:4px solid var(--ssb-ink, #0C576F); border-radius:10.5px; background:var(--ssm-bg, linear-gradient(#1192bc,#3ea2c7 30%,#5bb2d2 55%,#75c3de 78%,#8dd3ea)); box-shadow:0 18px 42px rgba(0,0,0,0.36); text-align:center; animation:ssb-pop-in 0.14s ease; }
     #ssb-dialog-panel * { box-sizing:border-box; font-size:inherit; letter-spacing:normal; }
-    #ssb-dialog-panel .ssb-dlg-title { margin:0 0 12px; font-family:"Sigmar One",sans-serif; font-weight:normal; font-size:26px; line-height:1.15; color:#fff; text-transform:uppercase; text-shadow:rgba(11,147,189,0.9) 3px 3px 0; }
+    #ssb-dialog-panel .ssb-dlg-title { margin:0 0 12px; font-family:"Sigmar One",sans-serif; font-weight:normal; font-size:26px; line-height:1.15; color:#fff; text-transform:uppercase; text-shadow:var(--ssm-shadow, rgba(11,147,189,0.9)) 3px 3px 0; }
     #ssb-dialog-panel .ssb-dlg-text { margin:0 0 14px; font-size:16px; font-weight:800; line-height:1.35; color:#fff; text-shadow:rgba(0,0,0,0.3) 1px 1px 0; white-space:pre-line; overflow-wrap:anywhere; }
     #ssb-dialog-panel .ssb-dlg-input { display:block; width:100%; height:42px; margin:0; padding:0 12px; border:3px solid var(--ssb-ink, #0C576F); border-radius:8px; background:var(--ssb-surface, var(--ssb-panel, #fff)); color:var(--ssb-ink, #0C576F); font-family:"Nunito",system-ui,sans-serif; font-size:17px; font-weight:800; text-align:left; outline:none; }
     #ssb-dialog-panel .ssb-dlg-input:focus { border-color:var(--ssb-orange, #FF981F); }
@@ -806,7 +846,7 @@
     #ssb-dialog-panel .ssb-dlg-btn:focus-visible { outline:3px solid #fff; outline-offset:2px; }
     #ssb-dialog-panel .ssb-dlg-green { --c:#13ba65; --b:#046306; --i1:#0e8c4c; --i2:#87ddbb; }
     #ssb-dialog-panel .ssb-dlg-red { --c:#e81616; --b:#881a1a; --i1:#d11414; --i2:#e29092; }
-    #ssb-dialog-panel .ssb-dlg-blue { --c:#0b93bd; --b:var(--ssb-ink, #0C576F); --i1:#086e8d; --i2:#00ade6; }
+    #ssb-dialog-panel .ssb-dlg-blue { --c:var(--ssm-btn, #0b93bd); --b:var(--ssb-ink, #0C576F); --i1:var(--ssm-btn-i1, #086e8d); --i2:var(--ssm-btn-i2, #00ade6); }
     #ssb-toast-stack { position:fixed; top:14px; left:0; right:0; z-index:2147483647; display:flex; flex-direction:column; align-items:center; gap:8px; pointer-events:none; font-family:"Nunito",system-ui,sans-serif; }
     #ssb-toast-stack * { font-size:inherit; letter-spacing:normal; }
     #ssb-toast-stack .ssb-toast { pointer-events:auto; cursor:pointer; max-width:min(540px,92vw); box-sizing:border-box; padding:10px 16px; border:3px solid var(--ssb-blue, #0E7697); border-radius:10px; background:var(--ssb-panel, #8ED9E8); color:var(--ssb-ink, #0C576F); font-size:15px; font-weight:800; line-height:1.3; text-align:center; white-space:pre-line; box-shadow:0 8px 22px rgba(0,0,0,0.3); animation:ssb-toast-in 0.16s ease; transition:opacity 0.2s; }
@@ -1845,15 +1885,15 @@
     }).finally(() => { view.busy = false; });
   }
 
-  const STATS_CSS = `
+  const STATS_CSS = `${SSM_THEME_TOKENS}
     #ssb-stats-overlay { position:fixed; inset:0; z-index:2147483646; display:none; align-items:center; justify-content:center; padding:12px; box-sizing:border-box; background:rgba(7,39,52,0.55); font-family:"Nunito",system-ui,sans-serif; }
     #ssb-stats-overlay.open { display:flex; }
     #ssb-stats-panel {
-      --st-ink:#0C576F; --st-sub:rgba(12,87,111,0.74); --st-glass:rgba(255,255,255,0.26); --st-glass-hi:rgba(255,255,255,0.44); --st-edge:rgba(255,255,255,0.55);
-      --st-line:rgba(12,87,111,0.12); --st-field:rgba(255,255,255,0.8); --st-orange:linear-gradient(180deg,#ffb23f,#ff961d); --st-orange-edge:#cf700c; --st-red:#c42020;
+      --st-ink:var(--ssb-ink, #0C576F); --st-sub:color-mix(in srgb, var(--st-ink) 74%, transparent); --st-glass:var(--ssm-glass, rgba(255,255,255,0.26)); --st-glass-hi:var(--ssm-glass-hi, rgba(255,255,255,0.44)); --st-edge:var(--ssm-glass-edge, rgba(255,255,255,0.55));
+      --st-line:color-mix(in srgb, var(--st-ink) 12%, transparent); --st-field:var(--ssm-surface, rgba(255,255,255,0.8)); --st-orange:linear-gradient(180deg,#ffb23f,#ff961d); --st-orange-edge:#cf700c; --st-red:#c42020;
       --st-lift:0 10px 26px rgba(8,62,84,0.16); --st-grid:minmax(0,1fr) 150px 100px;
       position:relative; box-sizing:border-box; display:flex; flex-direction:column; width:720px; max-height:min(640px, calc(76vh / var(--ssm-ui-scale, 1))); margin:0; padding:18px 22px 22px;
-      border:3px solid #0C576F; border-radius:12px; background:linear-gradient(#1192bc 0%, #3ea2c7 20%, #5bb2d2 42%, #75c3de 70%, #8dd3ea 100%);
+      border:3px solid var(--st-ink); border-radius:12px; background:var(--ssm-bg, linear-gradient(#1192bc 0%, #3ea2c7 20%, #5bb2d2 42%, #75c3de 70%, #8dd3ea 100%));
       color:var(--st-ink); box-shadow:0 18px 50px rgba(0,0,0,0.4); font-family:"Nunito",system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
       font-size:14px; font-weight:700; line-height:1.3; text-align:left; letter-spacing:normal; word-spacing:normal; font-variant-ligatures:none;
     }
@@ -1870,17 +1910,17 @@
     #ssb-stats-panel .ssb-head { flex:none; display:flex; align-items:center; gap:10px 16px; margin:0 0 14px; padding:0 0 14px; border-bottom:1px solid var(--st-edge); }
     #ssb-stats-panel .ssb-head .ssb-actions { flex:none; flex-wrap:nowrap; gap:6px; }
     #ssb-stats-panel .ssb-chips { flex:1 1 auto; min-width:0; display:flex; flex-wrap:wrap; align-items:center; gap:5px; }
-    #ssb-stats-panel .ssb-chip { display:inline-flex; align-items:center; height:28px; padding:0 10px; border:1px solid var(--st-edge); border-radius:999px; background:rgba(255,255,255,0.28); color:var(--st-sub); font-size:12px; font-weight:800; line-height:1; white-space:nowrap; }
-    #ssb-stats-panel .ssb-chip-strong { background:var(--st-field); color:var(--st-ink); font-weight:900; box-shadow:inset 0 1px 0 #fff; }
+    #ssb-stats-panel .ssb-chip { display:inline-flex; align-items:center; height:28px; padding:0 10px; border:1px solid var(--st-edge); border-radius:999px; background:var(--ssm-glass, rgba(255,255,255,0.28)); color:var(--st-sub); font-size:12px; font-weight:800; line-height:1; white-space:nowrap; }
+    #ssb-stats-panel .ssb-chip-strong { background:var(--st-field); color:var(--st-ink); font-weight:900; box-shadow:inset 0 1px 0 var(--ssm-surface-hi, #fff); }
     #ssb-stats-panel .ssb-ico { display:inline-flex; align-items:center; justify-content:center; width:32px; height:32px; padding:0; }
     #ssb-stats-panel .ssb-ico svg { flex:none; width:16px !important; height:16px !important; font-size:16px !important; fill:none; stroke:currentColor; stroke-width:2.4; stroke-linecap:round; stroke-linejoin:round; }
     #ssb-stats-panel .ssb-head-name { margin-right:4px; font-size:16px !important; font-weight:900; color:var(--st-ink); white-space:nowrap; }
     #ssb-stats-panel .ssb-fx { display:flex; gap:6px; margin-left:auto; }
     #ssb-stats-panel .ssb-btn.ssb-sm { height:30px; padding:0 11px; font-size:12px; }
     #ssb-stats-panel .ssb-btn { height:32px; padding:0 12px; border:1px solid var(--st-edge); border-radius:9px; background:var(--st-field); color:var(--st-ink); font-size:13px; font-weight:800; white-space:nowrap; box-shadow:0 2px 6px rgba(8,62,84,0.08); transition:background 0.15s, box-shadow 0.15s, transform 0.12s; }
-    #ssb-stats-panel .ssb-btn:hover { background:#fff; box-shadow:0 6px 14px rgba(8,62,84,0.14); }
+    #ssb-stats-panel .ssb-btn:hover { background:var(--ssm-surface-hi, #fff); box-shadow:0 6px 14px rgba(8,62,84,0.14); }
     #ssb-stats-panel .ssb-btn:active { transform:translateY(1px); }
-    #ssb-stats-panel .ssb-link { padding:2px 4px; border:none; background:none; color:var(--st-ink); font-size:13.5px; font-weight:800; text-decoration:underline; text-underline-offset:3px; text-decoration-color:rgba(12,87,111,0.35); white-space:nowrap; }
+    #ssb-stats-panel .ssb-link { padding:2px 4px; border:none; background:none; color:var(--st-ink); font-size:13.5px; font-weight:800; text-decoration:underline; text-underline-offset:3px; text-decoration-color:color-mix(in srgb, var(--st-ink) 35%, transparent); white-space:nowrap; }
     #ssb-stats-panel .ssb-link:hover { text-decoration-color:currentColor; }
     #ssb-stats-panel .ssb-danger { color:var(--st-red); }
     #ssb-stats-panel .ssb-link.ssb-danger { text-decoration-color:rgba(196,32,32,0.35); }
@@ -1891,8 +1931,8 @@
     #ssb-stats-panel :is(.ssb-body, .ssb-hist-list, .ssb-dd-list) { scrollbar-width:auto !important; scrollbar-color:auto !important; }
     #ssb-stats-panel :is(.ssb-body, .ssb-hist-list, .ssb-dd-list)::-webkit-scrollbar { width:6px; height:6px; }
     #ssb-stats-panel :is(.ssb-body, .ssb-hist-list, .ssb-dd-list)::-webkit-scrollbar-track { background:transparent; }
-    #ssb-stats-panel :is(.ssb-body, .ssb-hist-list, .ssb-dd-list)::-webkit-scrollbar-thumb { border-radius:999px; background:rgba(12,87,111,0.28); }
-    #ssb-stats-panel :is(.ssb-body, .ssb-hist-list, .ssb-dd-list)::-webkit-scrollbar-thumb:hover { background:rgba(12,87,111,0.5); }
+    #ssb-stats-panel :is(.ssb-body, .ssb-hist-list, .ssb-dd-list)::-webkit-scrollbar-thumb { border-radius:999px; background:color-mix(in srgb, var(--st-ink) 28%, transparent); }
+    #ssb-stats-panel :is(.ssb-body, .ssb-hist-list, .ssb-dd-list)::-webkit-scrollbar-thumb:hover { background:color-mix(in srgb, var(--st-ink) 50%, transparent); }
 
     /* Scoreboard */
     #ssb-stats-panel .ssb-cols { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); align-items:start; gap:14px; }
@@ -1900,7 +1940,7 @@
     #ssb-stats-panel .ssb-team-blue { --tc:#0E7697; }
     #ssb-stats-panel .ssb-team-red { --tc:#d82727; }
     #ssb-stats-panel .ssb-team-ffa { grid-column:1 / -1; }
-    #ssb-stats-panel .ssb-team-hdr { display:flex; align-items:baseline; gap:10px; padding:12px 14px 10px; border-top:4px solid var(--tc); border-bottom:1px solid var(--st-line); background:rgba(255,255,255,0.24); }
+    #ssb-stats-panel .ssb-team-hdr { display:flex; align-items:baseline; gap:10px; padding:12px 14px 10px; border-top:4px solid var(--tc); border-bottom:1px solid var(--st-line); background:var(--ssm-glass, rgba(255,255,255,0.24)); }
     #ssb-stats-panel .ssb-team-name { font-family:"Sigmar One",sans-serif; font-weight:normal; font-size:17px; line-height:1.2; text-transform:uppercase; color:var(--tc); }
     #ssb-stats-panel .ssb-team-info { font-size:13px; font-weight:700; color:var(--st-sub); }
     #ssb-stats-panel .ssb-team-score { margin-left:auto; font-size:15px; font-weight:900; color:var(--st-ink); }
@@ -1918,26 +1958,26 @@
     #ssb-stats-panel tbody tr:first-child td { border-top:none; }
     #ssb-stats-panel td.ssb-rank { font-size:13px; color:var(--st-sub); }
     #ssb-stats-panel td.ssb-name { font-weight:800; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-    #ssb-stats-panel tr.ssb-me td { background:rgba(255,255,255,0.55); }
+    #ssb-stats-panel tr.ssb-me td { background:var(--ssm-glass-hi, rgba(255,255,255,0.55)); }
     #ssb-stats-panel tr.ssb-me td.ssb-name { font-weight:900; }
     #ssb-stats-panel td.ssb-none { padding:14px; color:var(--st-sub); text-align:center; }
-    #ssb-stats-panel .ssb-empty { flex:none; padding:30px 20px; border:1px dashed rgba(12,87,111,0.3); border-radius:14px; background:rgba(255,255,255,0.18); color:var(--st-sub); font-size:15px; font-weight:800; text-align:center; }
+    #ssb-stats-panel .ssb-empty { flex:none; padding:30px 20px; border:1px dashed color-mix(in srgb, var(--st-ink) 30%, transparent); border-radius:14px; background:var(--ssm-glass, rgba(255,255,255,0.18)); color:var(--st-sub); font-size:15px; font-weight:800; text-align:center; }
 
     /* Match History */
     #ssb-stats-panel.ssb-v-hist { height:min(600px, calc(76vh / var(--ssm-ui-scale, 1))); }
     #ssb-stats-panel.ssb-v-hist .ssb-body { overflow:hidden; }
     #ssb-stats-panel .ssb-filters { flex:none; position:relative; z-index:3; display:flex; flex-wrap:wrap; align-items:center; gap:10px; }
     #ssb-stats-panel .ssb-dd { position:relative; }
-    #ssb-stats-panel .ssb-dd-btn { display:flex; align-items:center; gap:10px; min-width:200px; height:40px; padding:0 12px 0 14px; border:2px solid rgba(14,118,151,0.28); border-radius:12px; background:#fff; color:var(--st-ink); font-size:14.5px; font-weight:800; box-shadow:inset 0 2px 4px rgba(8,62,84,0.08); transition:border-color 0.15s, box-shadow 0.15s; }
-    #ssb-stats-panel .ssb-dd-btn:hover { border-color:rgba(14,118,151,0.5); }
+    #ssb-stats-panel .ssb-dd-btn { display:flex; align-items:center; gap:10px; min-width:200px; height:40px; padding:0 12px 0 14px; border:2px solid color-mix(in srgb, var(--ssb-blue, #0E7697) 28%, transparent); border-radius:12px; background:var(--ssm-surface, #fff); color:var(--st-ink); font-size:14.5px; font-weight:800; box-shadow:inset 0 2px 4px rgba(8,62,84,0.08); transition:border-color 0.15s, box-shadow 0.15s; }
+    #ssb-stats-panel .ssb-dd-btn:hover { border-color:color-mix(in srgb, var(--ssb-blue, #0E7697) 50%, transparent); }
     #ssb-stats-panel .ssb-dd.ssb-open .ssb-dd-btn { border-color:#ff981f; box-shadow:0 0 0 4px rgba(255,152,31,0.22); }
     #ssb-stats-panel .ssb-dd-val { flex:1; min-width:0; text-align:left; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     #ssb-stats-panel .ssb-dd-car { flex:none; width:16px; height:16px; fill:none; stroke:currentColor; stroke-width:3; stroke-linecap:round; stroke-linejoin:round; transition:transform 0.15s; }
     #ssb-stats-panel .ssb-dd.ssb-open .ssb-dd-car { transform:rotate(180deg); }
-    #ssb-stats-panel .ssb-dd-list { display:none; position:absolute; top:calc(100% + 6px); left:0; z-index:5; min-width:100%; max-height:280px; overflow-y:auto; padding:5px; border:1px solid var(--st-edge); border-radius:12px; background:#f4fbfe; box-shadow:0 14px 30px rgba(8,62,84,0.28); }
+    #ssb-stats-panel .ssb-dd-list { display:none; position:absolute; top:calc(100% + 6px); left:0; z-index:5; min-width:100%; max-height:280px; overflow-y:auto; padding:5px; border:1px solid var(--st-edge); border-radius:12px; background:var(--ssm-surface, #f4fbfe); box-shadow:0 14px 30px rgba(8,62,84,0.28); }
     #ssb-stats-panel .ssb-dd.ssb-open .ssb-dd-list { display:block; }
     #ssb-stats-panel .ssb-dd-opt { padding:8px 12px; border-radius:8px; color:var(--st-ink); font-size:14.5px; font-weight:800; white-space:nowrap; cursor:pointer; outline:none; }
-    #ssb-stats-panel .ssb-dd-opt:is(:hover, :focus) { background:rgba(14,118,151,0.12); }
+    #ssb-stats-panel .ssb-dd-opt:is(:hover, :focus) { background:color-mix(in srgb, var(--ssb-blue, #0E7697) 12%, transparent); }
     #ssb-stats-panel .ssb-dd-opt[aria-selected="true"] { background:var(--st-orange); color:#fff; text-shadow:0 1px 0 rgba(0,0,0,0.22); }
     #ssb-stats-panel .ssb-dd-opt[aria-selected="true"]:focus { box-shadow:inset 0 0 0 2px rgba(255,255,255,0.75); }
     #ssb-stats-panel :is(.ssb-colhd, .ssb-hist-row) { display:grid; grid-template-columns:var(--st-grid); align-items:center; column-gap:16px; }
@@ -1957,7 +1997,7 @@
     #ssb-stats-panel .ssb-hr-acts { display:flex; gap:4px; margin-left:-4px; opacity:0; pointer-events:none; }
     #ssb-stats-panel .ssb-hist-row:is(:hover, :focus-within) .ssb-hr-acts { opacity:1; pointer-events:auto; }
     #ssb-stats-panel .ssb-hist-row:not(.ssb-hr-live):is(:hover, :focus-within) .ssb-hr-info { opacity:0; pointer-events:none; }
-    #ssb-stats-panel .ssb-hr-live { border-color:#fff; background:var(--st-glass-hi); }
+    #ssb-stats-panel .ssb-hr-live { border-color:var(--ssm-surface-hi, #fff); background:var(--st-glass-hi); }
     @media (hover: none) { #ssb-stats-panel .ssb-hr-acts { opacity:1; pointer-events:auto; } #ssb-stats-panel .ssb-hist-row:not(.ssb-hr-live) .ssb-hr-info { opacity:0; pointer-events:none; } }
 
     /* Narrow screens: one column, and narrower list columns */
@@ -2603,7 +2643,7 @@
     // The Mod Menu (if it's installed) lists it with an on/off switch and a shortcut to its settings.
     (window.ssModMenuQueue = window.ssModMenuQueue || []).push({
       id: "stats-mod", name: "Stats Mod", version: VERSION, group: "mod",
-      description: "Match History: your last 40 matches and a live scoreboard, from the round button on the home screen or a key.",
+      description: "Match History: your recent matches (40 by default, up to unlimited with the shared history limit) and a live scoreboard, from the round button on the home screen or a key.",
       enable() {
         wanted = true;
         start();
