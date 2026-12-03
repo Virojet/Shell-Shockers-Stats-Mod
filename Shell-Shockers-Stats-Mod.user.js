@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Shell Shockers Stats Mod
-// @version      2.0.7
+// @version      2.0.8
 // @description  Match History for Shell Shockers: every match's kills, deaths and KDR, a live scoreboard, and pictures to share. Open it from the round button on the home screen or with a key you set in Settings.
 // @namespace    https://github.com/Virojet/Shell-Shockers-Stats-Mod
 // @author       Virojet
@@ -118,7 +118,7 @@
   "use strict";
   if (window.ssStatsMod) return;   // already running: Tampermonkey and the Mod Menu both started it
 
-  const VERSION = "2.0.7";
+  const VERSION = "2.0.8";
   const TAG = "[Stats Mod]";
   const betterHud = () => !!(window.SSB_VERSION || window.__ssbSettings || window.__ssbOpenHistory);
   if (betterHud()) {
@@ -140,10 +140,11 @@
   const SHOW_KEY = "tp-showMatchHistory";      // the home screen button (JSON true / false, on when missing)
   const HOTKEY_KEY = "tp-statsHotkey";         // the key, as KeyboardEvent.key ("" = none, missing = \)
   const CODE_KEY = "tp-statsHotkeyCode";       // { key, code }: the physical key it was set with
+  const HIDE_NAMES_KEY = "tp-statsHideNames";  // shared with Better HUD: mask other players' names in scoreboards & copies
   const HISTORY_MAX = 40;
   const HISTORY_LIMITS = new Set([0, 40, 100, 250, 500, 1000]);
   const HISTORY_KEPT_MAX = 20;
-  const DEFAULTS = Object.freeze({ show: true, key: "\\", code: "Backslash" });
+  const DEFAULTS = Object.freeze({ show: true, key: "\\", code: "Backslash", hideNames: false });
 
   const REGIONS = { singapore: "Singapore", uswest: "US West", sydney: "Sydney", uscentral: "US Central", useast: "US East", germany: "Germany", santiago: "Chile" };
   const MODES = { ctf: "Capture the Spatula", king: "King of the Coop", team: "Teams", ffa: "Free for All" };
@@ -396,10 +397,45 @@
      from another tab drops the copy in memory. */
   let histMem = null, histTimer = 0, histDirty = false;
   /* Better HUD (6.7+) stores each match's players compactly, as columns: { v: 2, cols: ["name", ...], rows: [[...], ...] }.
-     They are expanded back to plain player objects here, exactly as Better HUD reads them (an empty cell is left out,
-     and no __proto__, constructor or prototype key is ever set), so its history opens here too. This mod writes the
-     plain form, which Better HUD reads unchanged, and exports stay plain JSON and CSV. */
+     History is packed to compact v2 when saved to localStorage and expanded back to plain player objects in memory
+     (leaving out empty cells and never setting __proto__, constructor or prototype), so Better HUD and Stats Mod share
+     one compact format while JSON and CSV exports stay plain. */
   const BAD_KEY = new Set(["__proto__", "constructor", "prototype"]);
+  function packPlayers(players) {
+    if (!Array.isArray(players)) return players;
+    const cols = [], colIdx = Object.create(null);
+    for (const p of players) {
+      if (!p || typeof p !== "object") continue;
+      for (const k of Object.keys(p)) {
+        if (p[k] === undefined || BAD_KEY.has(k)) continue;
+        if (colIdx[k] === undefined) {
+          colIdx[k] = cols.length;
+          cols.push(k);
+        }
+      }
+    }
+    const rows = [];
+    for (const p of players) {
+      if (!p || typeof p !== "object") continue;
+      const row = new Array(cols.length);
+      let last = -1;
+      for (let c = 0; c < cols.length; c++) {
+        const v = p[cols[c]];
+        if (v !== undefined) {
+          row[c] = v;
+          last = c;
+        } else row[c] = null;
+      }
+      if (last + 1 < row.length) row.length = last + 1;
+      rows.push(row);
+    }
+    return { v: 2, cols, rows };
+  }
+  function packHist(list) {
+    if (!Array.isArray(list)) return [];
+    return list.map(h => h && typeof h === "object" && Array.isArray(h.players) ? { ...h, players: packPlayers(h.players) } : h);
+  }
+  const serializeHist = list => JSON.stringify(packHist(list || []));
   function unpackPlayers(players) {
     if (Array.isArray(players)) return players;
     if (!players || typeof players !== "object" || players.v !== 2 || !Array.isArray(players.cols) || !Array.isArray(players.rows)) return [];
@@ -441,7 +477,7 @@
     }
     histDirty = false;
     try {
-      if (histMem && histMem.length) localStorage.setItem(HISTORY_KEY, JSON.stringify(histMem));
+      if (histMem && histMem.length) localStorage.setItem(HISTORY_KEY, serializeHist(histMem));
       else localStorage.removeItem(HISTORY_KEY);
     } catch (e) { warn("Saving the history", e); }
   }
@@ -531,6 +567,57 @@
       trimHistory(list);
       histWrite(!!force);
     } catch (e) { warn("Saving the match", e); }
+  }
+
+  // Once at startup: fold any un-flushed tp-statsSession snapshot (after a crash or reload back to menus) into
+  // tp-statsHistory when not rejoining that match. The snapshot stays so rejoining within 5 min still picks it up.
+  function foldSession() {
+    try {
+      const raw = localStorage.getItem(SESSION_KEY);
+      if (!raw) return false;
+      let s;
+      try { s = JSON.parse(raw); } catch { return false; }
+      if (!s || typeof s !== "object" || typeof s.code !== "string" || !s.code) return false;
+      const start = +s.matchStartMs, ts = +s.ts, by = s.byName;
+      if (!(start > 0) || !(ts - start >= 2e4) || ts > Date.now() + 6e4) return false;
+      if (!by || typeof by !== "object" || Array.isArray(by)) return false;
+      if (st.matchStartMs && st.gameCode === s.code && Math.abs(st.matchStartMs - start) < 15e3) return false;
+      const num = v => Number.isFinite(+v) && +v >= 0 ? Math.floor(+v) : 0;
+      const players = Object.keys(by).map(k => by[k])
+        .filter(o => o && typeof o === "object" && typeof o.name === "string" && o.name)
+        .map(o => ({ name: o.name, team: o.team || 0, kills: num(o.kills), deaths: num(o.deaths), isMe: !!o.isMe }));
+      if (!players.length) return false;
+      const list = hist();
+      const idx = list.findIndex(h => h && h.code === s.code && Math.abs((h.startMs || 0) - start) < 15e3);
+      if (idx >= 0 && (list[idx].endMs || 0) >= ts) return false;
+      const entry = {
+        code: s.code,
+        map: s.map || "",
+        server: s.server || "",
+        mode: s.mode || "",
+        startMs: start,
+        endMs: ts,
+        kotc: s.kotcScore && typeof s.kotcScore === "object" ? s.kotcScore : { 1: 0, 2: 0 },
+        players,
+      };
+      if (idx >= 0) {
+        const old = list[idx];
+        if (old.label !== undefined) entry.label = old.label;
+        if (old.kept) entry.kept = true;
+        if (old.no !== undefined) entry.no = old.no;
+        if (old.perf !== undefined) entry.perf = old.perf;
+        list[idx] = entry;
+      } else {
+        const at = list.findIndex(h => h && (h.startMs || 0) < start);
+        list.splice(at < 0 ? list.length : at, 0, entry);
+      }
+      trimHistory(list);
+      histWrite(true);
+      return true;
+    } catch (e) {
+      warn("Folding previous match session", e);
+      return false;
+    }
   }
 
   // After a reload in the same match (same code, same map, within 5 minutes) the counts carry on.
@@ -1063,10 +1150,29 @@
     return !!st.matchStartMs && !st._readyForReset && inGame() && !!(p && p.some && p.some(x => x));
   }
 
+  // Return shallow copies with other players masked as "Player 1", "Player 2", ... in scoreboard order, keeping
+  // the user's own row intact and never mutating saved history.
+  function aliasedPlayers(list, mode) {
+    const all = (list || []).filter(p => p && typeof p === "object");
+    const t = { 1: [], 2: [], 0: [] };
+    const alias = new Map();
+    for (const p of all) t[mode !== "ffa" && (p.team === 1 || p.team === 2) ? p.team : 0].push(p);
+    for (const a of Object.values(t)) a.sort((x, y) => (+y.kills || 0) - (+x.kills || 0) || (+x.deaths || 0) - (+y.deaths || 0));
+    let n = 0;
+    for (const p of t[1].concat(t[2], t[0])) {
+      if (!p.isMe) alias.set(p, "Player " + ++n);
+    }
+    return (list || []).map(p => alias.has(p) ? { ...p, name: alias.get(p) } : p);
+  }
+  function hideNamesBtn() {
+    const on = !!saved.hideNames;
+    return `<button type="button" class="ssb-btn ssb-ico" data-act="hidenames" aria-pressed="${on}" data-tooltip="Hide Other Players' Names: ${on ? "On" : "Off"}" aria-label="Hide Other Players' Names"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><path d="M1 1l22 22"/></svg></button>`;
+  }
+
   // One team's card: its name, player count (and the King of the Coop score), then # / Player / K / D / KDR.
   function teamCard(title, cls, players, mode, team, kotc) {
     const rows = players.map((p, i) =>
-      `<tr${p.isMe ? ' class="ssb-me"' : ""}><td class="ssb-rank">${i + 1}</td><td class="ssb-name">${esc(p.name || "Player")}</td><td>${+p.kills || 0}</td><td>${+p.deaths || 0}</td><td>${kdr(p.kills, p.deaths)}</td></tr>`
+      `<tr${p.isMe ? ' class="ssb-me" data-me="1"' : ""}><td class="ssb-rank">${i + 1}</td><td class="ssb-name">${esc(p.name || "Player")}</td><td>${+p.kills || 0}</td><td>${+p.deaths || 0}</td><td>${kdr(p.kills, p.deaths)}</td></tr>`
     ).join("") || `<tr><td class="ssb-none" colspan="5">No players</td></tr>`;
     const score = mode === "king" && (team === 1 || team === 2) ? `<span class="ssb-team-score">Score ${+(kotc && kotc[team]) || 0}</span>` : "";
     return `<section class="ssb-team ${cls}"><div class="ssb-team-hdr"><span class="ssb-team-name">${title}</span><span class="ssb-team-info">${players.length} ${players.length === 1 ? "player" : "players"}</span>${score}</div><table><colgroup><col class="ssb-c-rank"><col><col class="ssb-c-n"><col class="ssb-c-n"><col class="ssb-c-kdr"></colgroup><thead><tr><th>#</th><th>Player</th><th>K</th><th>D</th><th>KDR</th></tr></thead><tbody>${rows}</tbody></table></section>`;
@@ -1074,8 +1180,9 @@
   // Blue and Red side by side when either team has players, anyone without a team in a full-width card below.
   // Sorted by kills, then fewer deaths.
   function teamsHtml(list, mode, empty, kotc) {
+    const shown = saved.hideNames ? aliasedPlayers(list, mode) : list;
     const t = { 1: [], 2: [], 0: [] };
-    for (const p of list || []) if (p && typeof p === "object") t[p.team === 1 || p.team === 2 ? p.team : 0].push(p);
+    for (const p of shown || []) if (p && typeof p === "object") t[mode !== "ffa" && (p.team === 1 || p.team === 2) ? p.team : 0].push(p);
     for (const a of Object.values(t)) a.sort((x, y) => (+y.kills || 0) - (+x.kills || 0) || (+x.deaths || 0) - (+y.deaths || 0));
     const teams = t[1].length || t[2].length;
     let out = teams ? teamCard("Blue Team", "ssb-team-blue", t[1], mode, 1, kotc) + teamCard("Red Team", "ssb-team-red", t[2], mode, 2, kotc) : "";
@@ -1115,13 +1222,23 @@
     on('[data-act="backhist"]', () => {
       const k = view.key;
       sound("ui_toggletab");
-      openHistory(name === "live" ? ".ssb-hr-live" : k ? rowSel(k[0], k[1]) : null, view.top);
+      openHistory(name === "live" ? ".ssb-hr-live > .ssb-hr-open" : k ? rowOpenSel(k[0], k[1]) : null, view.top);
     });
     on('[data-act="copy"]', copyImage);
     on('[data-act="copytext"]', () => copyMatchText(name === "live" ? liveMatchObj() : match, name === "live"));
     on('[data-act="download"]', downloadImage);
+    on('[data-act="hidenames"]', () => {
+      sound("ui_click");
+      saved.hideNames = !saved.hideNames;
+      try { localStorage.setItem(HIDE_NAMES_KEY, JSON.stringify(saved.hideNames)); } catch (e) { warn("Saving privacy setting", e); }
+      copySplit = null;
+      if (name === "live") openLive('[data-act="hidenames"]');
+      else if (name === "match" && match) openMatch(match, '[data-act="hidenames"]');
+      toast(saved.hideNames ? "Other players' names are hidden as Player 1, Player 2 and so on." : "Everyone's names are shown again.");
+    });
   }
   const rowSel = (code, start) => '.ssb-hist-row[data-code="' + CSS.escape(code) + '"][data-start="' + CSS.escape(start) + '"]';
+  const rowOpenSel = (code, start) => rowSel(code, start) + " > .ssb-hr-open";
 
   // Once a second while the window is open: the match time, and the live row's K / D.
   function startViewTick() {
@@ -1254,7 +1371,7 @@
       [esc(st.map || ""), st.server && esc(regionName(st.server)), esc(modeName(mode)), on && `<span class="ssb-dur">${liveDur()}</span>`]);
     ov.innerHTML = shell("live",
       iconBtn("backhist", "Match History") + iconBtn("copy", "Copy Image") + iconBtn("copytext", "Copy as Text") +
-      iconBtn("download", "Download") + iconBtn("reset", "Reset Live Stats", "ssb-danger") + iconBtn("close", "Close", "ssb-danger"),
+      iconBtn("download", "Download") + hideNamesBtn() + iconBtn("reset", "Reset Live Stats", "ssb-danger") + iconBtn("close", "Close", "ssb-danger"),
       teamsHtml(st.snapshot, mode, "No player data yet. Join a match and the scoreboard shows up here.", st.kotcScore), chips);
     wire(ov, "live", "Live match", focus);
     ov.querySelector('[data-act="reset"]').onclick = resetLive;
@@ -1408,13 +1525,16 @@
     const maps = [...new Set([...all.map(h => h.map), live && lMap].filter(Boolean).map(String))].sort();
     const lm = liveMe(), lk = +lm.kills || 0, ld = +lm.deaths || 0;
     const liveRow = showLive
-      ? `<div class="ssb-hist-row ssb-hr-live" tabindex="0" role="button" data-live="1" aria-label="${esc("Current match, " + (lMap || "unknown map") + ", playing now")}"><div class="ssb-hr-main"><div class="ssb-hr-name">${esc((cur && cur.label) || st.gameCode || "Current match")}</div><div class="ssb-hr-sub">${[cur && cur.label && st.gameCode, lMap, modeName(lMode), st.server && regionName(st.server)].filter(Boolean).map(esc).join(" &middot; ") || "&nbsp;"}</div></div><div class="ssb-hr-when"><div class="ssb-hr-info"><div class="ssb-hr-strong">Playing now</div><div class="ssb-hr-sub ssb-dur">${liveDur()}</div></div></div><div class="ssb-hr-kd ssb-live-kd"><div class="ssb-hr-strong">${lk} / ${ld}</div><div class="ssb-hr-sub">KDR ${kdr(lk, ld)}</div></div></div>`
+      ? `<div class="ssb-hist-row ssb-hr-live" role="listitem" data-live="1"><button type="button" class="ssb-hr-open" aria-label="${esc("Open current match, " + (lMap || "unknown map") + ", playing now")}"></button><div class="ssb-hr-main"><div class="ssb-hr-name">${esc((cur && cur.label) || st.gameCode || "Current match")}</div><div class="ssb-hr-sub">${[cur && cur.label && st.gameCode, lMap, modeName(lMode), st.server && regionName(st.server)].filter(Boolean).map(esc).join(" &middot; ") || "&nbsp;"}</div></div><div class="ssb-hr-when"><div class="ssb-hr-info"><div class="ssb-hr-strong">Playing now</div><div class="ssb-hr-sub ssb-dur">${liveDur()}</div></div></div><div class="ssb-hr-kd ssb-live-kd"><div class="ssb-hr-strong">${lk} / ${ld}</div><div class="ssb-hr-sub">KDR ${kdr(lk, ld)}</div></div></div>`
       : "";
-    const rows = liveRow + shown.filter(h => !isCur(h)).map(h => {
+    const rowItems = liveRow + shown.filter(h => !isCur(h)).map(h => {
       const m = me(h), k = +m.kills || 0, d = +m.deaths || 0, len = matchLen(h), name = h.label || h.code || "-";
       const meta = [h.label && h.code, h.map, modeName(h.mode), h.server && regionName(h.server)].filter(Boolean).map(esc).join(" &middot; ");
-      return `<div class="ssb-hist-row" tabindex="0" role="button" ${keyOf(h)} aria-label="${esc(name + ", " + (h.map || "unknown map") + ", " + k + " kills, " + d + " deaths")}"><div class="ssb-hr-main"><div class="ssb-hr-name">${esc(name)}</div><div class="ssb-hr-sub">${meta || "&nbsp;"}</div></div><div class="ssb-hr-when"><div class="ssb-hr-info"><div class="ssb-hr-strong">${esc(when(h.startMs))}</div><div class="ssb-hr-sub">${len || "&nbsp;"}</div></div><div class="ssb-hr-acts"><button type="button" class="ssb-hist-abtn ssb-link" data-hact="rename" ${keyOf(h)}>Rename</button><button type="button" class="ssb-hist-abtn ssb-link ssb-danger" data-hact="del" ${keyOf(h)}>Delete</button></div></div><div class="ssb-hr-kd"><div class="ssb-hr-strong">${k} / ${d}</div><div class="ssb-hr-sub">KDR ${kdr(k, d)}</div></div></div>`;
-    }).join("") || `<div class="ssb-empty">${all.length ? "No saved matches fit these filters." : "No games recorded yet. Finish a match and it shows up here."}</div>`;
+      return `<div class="ssb-hist-row" role="listitem" ${keyOf(h)}><button type="button" class="ssb-hr-open" aria-label="${esc("Open match: " + name + ", " + (h.map || "unknown map") + ", " + k + " kills, " + d + " deaths")}"></button><div class="ssb-hr-main"><div class="ssb-hr-name">${esc(name)}</div><div class="ssb-hr-sub">${meta || "&nbsp;"}</div></div><div class="ssb-hr-when"><div class="ssb-hr-info"><div class="ssb-hr-strong">${esc(when(h.startMs))}</div><div class="ssb-hr-sub">${len || "&nbsp;"}</div></div><div class="ssb-hr-acts"><button type="button" class="ssb-hist-abtn ssb-link" data-hact="rename" ${keyOf(h)} aria-label="${esc("Rename " + name)}">Rename</button><button type="button" class="ssb-hist-abtn ssb-link ssb-danger" data-hact="del" ${keyOf(h)} aria-label="${esc("Delete " + name)}">Delete</button></div></div><div class="ssb-hr-kd"><div class="ssb-hr-strong">${k} / ${d}</div><div class="ssb-hr-sub">KDR ${kdr(k, d)}</div></div></div>`;
+    }).join("");
+    const rows = rowItems
+      ? `<div class="ssb-hist-rows" role="list" aria-label="Matches">${rowItems}</div>`
+      : `<div class="ssb-empty">${all.length ? "No saved matches fit these filters." : "No games recorded yet. Finish a match and it shows up here."}</div>`;
     const body = (all.length
       ? `<div class="ssb-filters">${ddHtml("mode", "All modes", flt.mode, modes, modeName)}${ddHtml("map", "All maps", flt.map, maps)}<span class="ssb-fx"><button type="button" class="ssb-btn ssb-sm" data-act="exjson" data-tooltip="Download the matches shown as JSON">JSON</button><button type="button" class="ssb-btn ssb-sm" data-act="excsv" data-tooltip="Download the matches shown as a spreadsheet (CSV)">CSV</button></span></div>`
       : "") + (all.length || showLive ? `<div class="ssb-colhd" aria-hidden="true"><span>Match</span><span>Played</span><span>K / D</span></div>` : "") +
@@ -1459,13 +1579,17 @@
       openMatch(h);
     };
     for (const row of ov.querySelectorAll(".ssb-hist-row")) {
-      row.onclick = () => open(row);
-      row.onkeydown = e => {
-        if (e.target === row && (e.key === "Enter" || e.key === " ")) {
-          e.preventDefault();
-          open(row);
-        }
+      row.onclick = e => {
+        if (e.target && e.target.closest && e.target.closest(".ssb-hist-abtn")) return;
+        open(row);
       };
+      const openBtn = row.querySelector(":scope > .ssb-hr-open");
+      if (openBtn) {
+        openBtn.onclick = e => {
+          e.stopPropagation();
+          open(row);
+        };
+      }
     }
     for (const b of ov.querySelectorAll(".ssb-hist-abtn")) {
       b.onclick = async e => {
@@ -1490,7 +1614,7 @@
             else delete H[i].label;
             histSet(H);
           }
-          openHistory(rowSel(b.getAttribute("data-code") || "", b.getAttribute("data-start") || ""), t);
+          openHistory(rowOpenSel(b.getAttribute("data-code") || "", b.getAttribute("data-start") || ""), t);
         }
       };
     }
@@ -1597,7 +1721,7 @@
           return;
         }
         // Change the cached copy only after storage succeeds.
-        localStorage.setItem(HISTORY_KEY, JSON.stringify(result.matches));
+        localStorage.setItem(HISTORY_KEY, serializeHist(result.matches));
         histMem = result.matches;
         clearTimeout(histTimer);
         histTimer = 0;
@@ -1624,7 +1748,7 @@
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }
 
-  function openMatch(h) {
+  function openMatch(h, focus) {
     if (!h) return;
     const ov = overlay(), mode = h.mode || "ffa";
     const chips = chipsHtml(
@@ -1632,9 +1756,9 @@
       [esc(h.map || ""), h.server && esc(regionName(h.server)), esc(modeName(mode)), esc(matchLen(h))]);
     ov.innerHTML = shell("match",
       iconBtn("backhist", "Match History") + iconBtn("copy", "Copy Image") + iconBtn("copytext", "Copy as Text") +
-      iconBtn("download", "Download") + iconBtn("close", "Close", "ssb-danger"),
+      iconBtn("download", "Download") + hideNamesBtn() + iconBtn("close", "Close", "ssb-danger"),
       teamsHtml(h.players, mode, "No player data was saved for this match.", h.kotc || { 1: 0, 2: 0 }), chips);
-    wire(ov, "match", "Match details", '[data-act="backhist"]', h);
+    wire(ov, "match", "Match details", focus || '[data-act="backhist"]', h);
   }
 
   /* ---- Copy as Text (Discord-safe, <= 2,000 chars per message) ---- */
@@ -1663,8 +1787,9 @@
     const cut = (v, n) => len(v) > n ? [...v].slice(0, n - 1).join("") + "…" : v;
     const time = live ? (h.startMs ? liveDur() : "") : matchLen(h);
     const facts = [h.map && plain(h.map), h.server && plain(regionName(h.server)), modeName(mode), h.startMs && when(h.startMs), time].filter(Boolean);
+    const players = saved.hideNames ? aliasedPlayers(h.players, mode) : (h.players || []);
     const t = { 1: [], 2: [], 0: [] };
-    for (const p of h.players || []) {
+    for (const p of players) {
       if (p && typeof p === "object") t[mode !== "ffa" && (p.team === 1 || p.team === 2) ? p.team : 0].push(p);
     }
     for (const a of Object.values(t)) a.sort((x, y) => (+y.kills || 0) - (+x.kills || 0) || (+x.deaths || 0) - (+y.deaths || 0));
@@ -1913,6 +2038,7 @@
     #ssb-stats-panel .ssb-chip { display:inline-flex; align-items:center; height:28px; padding:0 10px; border:1px solid var(--st-edge); border-radius:999px; background:var(--ssm-glass, rgba(255,255,255,0.28)); color:var(--st-sub); font-size:12px; font-weight:800; line-height:1; white-space:nowrap; }
     #ssb-stats-panel .ssb-chip-strong { background:var(--st-field); color:var(--st-ink); font-weight:900; box-shadow:inset 0 1px 0 var(--ssm-surface-hi, #fff); }
     #ssb-stats-panel .ssb-ico { display:inline-flex; align-items:center; justify-content:center; width:32px; height:32px; padding:0; }
+    #ssb-stats-panel .ssb-ico[aria-pressed="true"] { border-color:var(--st-ink); background:var(--ssm-surface-hi, #fff); box-shadow:inset 0 0 0 1px var(--st-ink); }
     #ssb-stats-panel .ssb-ico svg { flex:none; width:16px !important; height:16px !important; font-size:16px !important; fill:none; stroke:currentColor; stroke-width:2.4; stroke-linecap:round; stroke-linejoin:round; }
     #ssb-stats-panel .ssb-head-name { margin-right:4px; font-size:16px !important; font-weight:900; color:var(--st-ink); white-space:nowrap; }
     #ssb-stats-panel .ssb-fx { display:flex; gap:6px; margin-left:auto; }
@@ -1984,8 +2110,10 @@
     #ssb-stats-panel .ssb-colhd { flex:none; margin-bottom:-8px; padding:0 17px; font-size:11px; font-weight:800; letter-spacing:0.6px !important; text-transform:uppercase; color:var(--st-sub); }
     #ssb-stats-panel :is(.ssb-colhd span:last-child, .ssb-hr-kd) { text-align:right; }
     #ssb-stats-panel .ssb-hist-list { flex:1 1 auto; min-height:0; display:flex; flex-direction:column; gap:8px; margin:0 -10px; padding:4px 10px 10px; overflow-y:auto; }
-    #ssb-stats-panel .ssb-hist-row { flex:none; min-height:64px; padding:10px 16px; border:1px solid var(--st-edge); border-radius:14px; background:var(--st-glass); box-shadow:inset 0 1px 0 rgba(255,255,255,0.5), 0 2px 6px rgba(8,62,84,0.06); cursor:pointer; transition:background 0.15s, box-shadow 0.15s, transform 0.15s; }
-    #ssb-stats-panel .ssb-hist-row:is(:hover, :focus-visible) { background:var(--st-glass-hi); box-shadow:inset 0 1px 0 rgba(255,255,255,0.6), 0 8px 18px rgba(8,62,84,0.12); transform:translateY(-1px); }
+    #ssb-stats-panel .ssb-hist-rows { flex:none; display:flex; flex-direction:column; gap:8px; }
+    #ssb-stats-panel .ssb-hist-row { position:relative; flex:none; min-height:64px; padding:10px 16px; border:1px solid var(--st-edge); border-radius:14px; background:var(--st-glass); box-shadow:inset 0 1px 0 rgba(255,255,255,0.5), 0 2px 6px rgba(8,62,84,0.06); cursor:pointer; transition:background 0.15s, box-shadow 0.15s, transform 0.15s; }
+    #ssb-stats-panel .ssb-hist-row > .ssb-hr-open { -webkit-appearance:none; appearance:none; position:absolute; inset:0; z-index:0; display:block; width:auto; height:auto; min-height:0; margin:0; padding:0; border:0; border-radius:inherit; background:transparent !important; box-shadow:none; color:inherit; font:inherit; pointer-events:none; }
+    #ssb-stats-panel .ssb-hist-row:is(:hover, :has(> .ssb-hr-open:focus-visible)) { background:var(--st-glass-hi); box-shadow:inset 0 1px 0 rgba(255,255,255,0.6), 0 8px 18px rgba(8,62,84,0.12); transform:translateY(-1px); }
     #ssb-stats-panel .ssb-hr-main { min-width:0; }
     #ssb-stats-panel .ssb-hr-name { font-size:16px; font-weight:900; color:var(--st-ink); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
     #ssb-stats-panel .ssb-hr-sub { margin-top:2px; font-size:12.5px; font-weight:700; color:var(--st-sub); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -2007,7 +2135,7 @@
     }
     @media (prefers-reduced-motion: reduce) {
       #ssb-stats-panel.ssb-in { animation:none; }
-      #ssb-stats-panel .ssb-hist-row:is(:hover, :focus-visible) { transform:none; }
+      #ssb-stats-panel .ssb-hist-row:is(:hover, :has(> .ssb-hr-open:focus-visible)) { transform:none; }
     }
     /* The pictures: only the chips and the scoreboard. */
     #ssb-stats-panel.ssb-shot { height:auto !important; animation:none !important; box-shadow:none; }
@@ -2099,7 +2227,7 @@
   `;
   const still = () => !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   const btnWanted = () => running && saved.show;
-  let btnSig = "", btnTicks = 0, btnMO = null;
+  let btnSig = "", btnTicks = 0, btnMO = null, btnRoot = null, btnHost = null;
 
   const visible = n => {
     if (n.checkVisibility && !n.checkVisibility()) return false;
@@ -2142,34 +2270,52 @@
     for (const c of grp.children) s += (c.id || c.className) + ":" + c.style.display + ";";
     return s;
   }
-  // On the menus a MutationObserver puts the button in as soon as the row exists and keeps it in place. When nothing
-  // moved, a call is a lookup and a string compare. It's off while playing and while the button is turned off.
-  function watchBtn() {
-    if (btnMO || !btnWanted() || document.pointerLockElement || !document.body) return;
+  // Scope the button MutationObserver strictly to the play-button row (and its immediate non-body container when
+  // mounted), falling back to the 1 s menu poll when unmounted — zero document.body subtree observation.
+  function watchBtn(grp) {
+    if (!btnWanted() || document.pointerLockElement) {
+      unwatchBtn();
+      return;
+    }
+    const row = grp || document.querySelector(".play-panel-btn-group");
+    if (!row) {
+      unwatchBtn();
+      return;
+    }
+    const parent = row.parentElement;
+    const host = parent && parent !== document.body && parent !== document.documentElement ? parent : row;
+    if (btnMO && btnRoot === row && btnHost === host) return;
+    unwatchBtn();
+    btnRoot = row;
+    btnHost = host;
     btnMO = new MutationObserver(() => injectBtn());
-    btnMO.observe(document.body, { childList: true, subtree: true });
+    btnMO.observe(row, { childList: true });
+    if (host !== row) btnMO.observe(host, { childList: true });
   }
   function unwatchBtn() {
     if (btnMO) {
       btnMO.disconnect();
       btnMO = null;
     }
+    btnRoot = null;
+    btnHost = null;
   }
   // poll === true: the 1 s menu tick, which also re-checks the place every 8th time.
   function injectBtn(poll) {
     if (document.pointerLockElement) return;
-    if (poll === true) {
-      if (btnWanted()) watchBtn();
-      else unwatchBtn();
-    }
     const existing = document.getElementById(BTN_ID);
     if (!btnWanted()) {
+      unwatchBtn();
       if (existing) existing.remove();
       btnSig = "";
       return;
     }
     const grp = document.querySelector(".play-panel-btn-group");
-    if (!grp) return;
+    if (!grp) {
+      unwatchBtn();
+      return;
+    }
+    watchBtn(grp);
     if (existing && existing.parentElement === grp && rowSig(grp) === btnSig && (poll !== true || ++btnTicks % 8)) return;
     btnTicks = 0;
     addStyle("ssm-btn-style", BTN_CSS);
@@ -2210,6 +2356,10 @@
         if (c && typeof c === "object" && c.key === s.key && typeof c.code === "string") s.code = c.code;
       }
     } catch (e) { /* the key without its code */ }
+    try {
+      const v = localStorage.getItem(HIDE_NAMES_KEY);
+      if (v !== null) s.hideNames = JSON.parse(v) === true;
+    } catch (e) { /* the default */ }
     return s;
   }
   // Only what changed is written; a default is kept as no entry at all.
@@ -2466,7 +2616,7 @@
 
   /* ---- The key ---- */
   function onHotkey(e) {
-    if (!running || e.repeat || !e.key || !saved.key) return;
+    if (!running || dialogOpen || e.repeat || !e.key || !saved.key) return;
     if ((e.ctrlKey || e.metaKey || e.altKey) && !e.getModifierState("AltGraph")) return;
     const t = document.activeElement;
     if (t && (/^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName) || t.isContentEditable)) return;
@@ -2512,7 +2662,7 @@
   }
   function onStorage(e) {
     if ((e.key === HISTORY_KEY || e.key === null) && !histTimer && !histDirty) histMem = null;
-    if (e.key === null || e.key === SHOW_KEY || e.key === HOTKEY_KEY || e.key === CODE_KEY) {
+    if (e.key === null || e.key === SHOW_KEY || e.key === HOTKEY_KEY || e.key === CODE_KEY || e.key === HIDE_NAMES_KEY) {
       saved = readSettings();
       if (!pending) renderRows();
       syncBtn();
@@ -2535,6 +2685,7 @@
     running = true;
     histMem = null;
     saved = readSettings();
+    foldSession();
     trackTimer = setInterval(track, 1000);
     saveTimer = setInterval(save, 3000);
     menuTimer = setInterval(tick, 1000);

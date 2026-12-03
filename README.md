@@ -7,7 +7,7 @@
 **Match History for Shell Shockers: your kills, deaths and KDR from every match, a live scoreboard, and pictures to share.**
 
 [![Install](https://img.shields.io/badge/Install-Stats%20Mod-0b93bd?style=for-the-badge)](https://raw.githubusercontent.com/Virojet/Shell-Shockers-Stats-Mod/main/Shell-Shockers-Stats-Mod.user.js)
-![Version](https://img.shields.io/badge/version-2.0.7-0C576F?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-2.0.8-0C576F?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-13ba65?style=for-the-badge)
 [![Installs](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fabacus.jasoncameron.dev%2Fget%2Fvirojet-stats-mod%2Finstalls&query=%24.value&label=installs&color=2ea44f&style=for-the-badge)](#privacy)
 
@@ -39,6 +39,13 @@ Both are in the game's own Settings and are kept when you press **Confirm**.
 |---|---|
 | Keybindings ▸ **Match History** | The key that opens it, `\` to start with. Click the box and press a key. Backspace there means no key. |
 | Misc ▸ More options ▸ **Show match history button** | Shows the round button (on to start with). The key works either way. |
+
+## Fixed in 2.0.8
+
+- **Hide Other Players' Names:** added a persisted privacy toggle (shared with Better HUD's `tp-statsHideNames`) to live and saved scoreboards that masks other players as `Player 1`, `Player 2`, ... in scoreboard views, Copy Image, Download, and Copy as Text while keeping your own row recognizable and saved history untouched.
+- **Accessible Match History rows & modal hotkey guard:** replaced nested interactive controls in Match History rows with sibling Open / Rename / Delete buttons for proper keyboard Tab order and screen-reader semantics, and prevented the Match History hotkey from toggling the panel behind an open confirm/prompt dialog.
+- **Compact v2 history & crash-recovery folding:** writes Match History in Better HUD's compact v2 column format (while keeping JSON/CSV exports plain) and folds any un-flushed `tp-statsSession` snapshot into Match History on startup after a crash or reload.
+- **Scoped home-screen button observer:** replaced `document.body` subtree observation with a targeted observer on `.play-panel-btn-group` and its immediate container.
 
 ## Fixed in 2.0.7
 
