@@ -1,6 +1,6 @@
 // ==UserScript==
 // @name         Shell Shockers Stats Mod
-// @version      2.0.8
+// @version      2.0.9
 // @description  Match History for Shell Shockers: every match's kills, deaths and KDR, a live scoreboard, and pictures to share. Open it from the round button on the home screen or with a key you set in Settings.
 // @namespace    https://github.com/Virojet/Shell-Shockers-Stats-Mod
 // @author       Virojet
@@ -109,6 +109,8 @@
    counts those too. A player who leaves keeps what they did in their last second, and so does a match you leave;
    one who leaves in your first minute keeps their row if they killed or died while you were there. The match
    code and server come from the address of the match's connection.
+   Shell Shockers 1.1 (December 2026) runs matches in its own engine, in a worker: there the same player list,
+   your place and every kill are read from the messages the engine sends the page (see "Shell Shockers 1.1" below).
 
    The history is kept in this site's storage under the same name Better HUD uses, so the two share it. Better HUD
    has Match History built in, so with Better HUD running the Stats Mod stays off.
@@ -118,7 +120,7 @@
   "use strict";
   if (window.ssStatsMod) return;   // already running: Tampermonkey and the Mod Menu both started it
 
-  const VERSION = "2.0.8";
+  const VERSION = "2.0.9";
   const TAG = "[Stats Mod]";
   const betterHud = () => !!(window.SSB_VERSION || window.__ssbSettings || window.__ssbOpenHistory);
   if (betterHud()) {
@@ -313,6 +315,142 @@
         },
       });
     } catch (e) { warn("Watching the game's connection", e); }
+  })();
+
+  /* ---- Shell Shockers 1.1 ----
+     1.1 runs matches in a Rust engine inside a worker (rust/worker.js). The game's code arrives as an external file,
+     so the patches above never see it, and the match's connection is opened in the worker, where the WebSocket
+     watch above can't see it. The page and the worker talk in plain messages, and three of them carry what the
+     Stats Mod needs: ["wsOpen", id, address] (the match's connection), ["match", id, socket, mapJson, ...] (the map)
+     and, from the worker, ["frame", id, dt, eventsJson, hudJson, rosterJson, frames] (the roster when it changes,
+     your own player number as the HUD's "me", and the kill feed's events). This only reads copies of those
+     messages: nothing is changed, held back or sent. window.players keeps the shape the 1.0 game had (one object per
+     player for as long as they're in the match, with stats.kills, stats.deaths, totalKills, team, name and
+     gameData.mapIdx), so the tracker below works the same on both. A player's kills are the bigger of the
+     scoreboard's rises and the kill feed's count, so a kill the scoreboard leaves off (a trade) still counts once.
+     When the engine has no worker (a browser without OffscreenCanvas) nothing reaches here. Better HUD has the
+     same bridge; with Better HUD running this one does nothing. */
+  const rust = { client: 0, byId: new Map(), me: null, mapName: "", mapIdx: -1, events: 0 };
+  function rustMapIdx() {
+    if (rust.mapIdx >= 0 || !rust.mapName) return rust.mapIdx;
+    try {
+      const maps = vue().maps;
+      if (Array.isArray(maps)) rust.mapIdx = maps.findIndex(m => m && m.name === rust.mapName);
+    } catch (e) { /* the menus aren't up yet */ }
+    return rust.mapIdx;
+  }
+  // A counter from the scoreboard (rises only) and one from the kill feed: the bigger, on top of where it started.
+  function rustTally(t, now) {
+    if (typeof now === "number" && Number.isFinite(now)) {
+      if (t.last === null) t.base = t.last = now;
+      else {
+        if (now > t.last) t.rose += now - t.last;
+        t.last = now;
+      }
+    }
+    return t.base + Math.max(t.rose, t.feed);
+  }
+  function rustPlayer(r) {
+    const p = { id: r.id, uid: r.uid, stats: { kills: 0, deaths: 0 }, totalKills: 0, gameData: { mapIdx: -1 } };
+    Object.defineProperty(p, "__ssmTally", {
+      value: { k: { base: 0, last: null, rose: 0, feed: 0 }, d: { base: 0, last: null, rose: 0, feed: 0 } },
+    });
+    return p;
+  }
+  function rustRoster(id, hudJson, rosterJson) {
+    const slow = JSON.parse(rosterJson), roster = slow && slow.roster;
+    if (!Array.isArray(roster)) return;
+    if (id !== rust.client) {
+      rust.client = id;
+      rust.byId = new Map();
+      rust.me = null;
+    } else if (!roster.length && rust.byId.size) return;   // a passing empty roster mustn't empty the match
+    if (typeof hudJson === "string" && hudJson) {
+      const hud = JSON.parse(hudJson);
+      if (hud && typeof hud.me === "number") rust.me = hud.me;
+    }
+    const list = [], seen = new Set(), mi = rustMapIdx();
+    for (const r of roster) {
+      if (!r || typeof r.id !== "number" || r.id < 0 || r.id > 255) continue;
+      let p = rust.byId.get(r.id);
+      if (!p || p.uid !== r.uid) rust.byId.set(r.id, p = rustPlayer(r));   // someone new in that number
+      p.name = typeof r.name === "string" ? r.name : "";
+      p.safeName = typeof r.safeName === "string" ? r.safeName : "";
+      p.team = r.team | 0;
+      p.inPlay = !!r.inPlay;
+      p.stats.kills = p.totalKills = rustTally(p.__ssmTally.k, r.kills);
+      p.stats.deaths = rustTally(p.__ssmTally.d, r.deaths);
+      p.gameData.mapIdx = mi;
+      seen.add(r.id);
+      list[r.id] = p;
+    }
+    for (const k of Array.from(rust.byId.keys())) if (!seen.has(k)) rust.byId.delete(k);
+    window.players = list;
+    if (rust.me !== null) window.myPlayerIdx = rust.me;
+  }
+  function rustKills(id, eventsJson) {
+    if (id !== rust.client || eventsJson.indexOf('"killed"') < 0) return;
+    const events = JSON.parse(eventsJson);
+    if (!Array.isArray(events)) return;
+    for (const e of events) {
+      if (!e || e.t !== "killed") continue;
+      const killer = rust.byId.get(e.killer), victim = rust.byId.get(e.killed);
+      if (victim) {
+        victim.__ssmTally.d.feed++;
+        victim.stats.deaths = rustTally(victim.__ssmTally.d);
+      }
+      if (killer && killer !== victim) {
+        killer.__ssmTally.k.feed++;
+        killer.stats.kills = killer.totalKills = rustTally(killer.__ssmTally.k);
+      }
+    }
+  }
+  function rustToWorker(msg) {
+    if (!Array.isArray(msg) || betterHud()) return;
+    if (msg[0] === "wsOpen" && typeof msg[2] === "string") noteSocket(msg[2]);
+    else if (msg[0] === "match" && typeof msg[3] === "string") {
+      let name = "";
+      try { name = JSON.parse(msg[3]).name; } catch (e) { /* not the map */ }
+      rust.mapName = typeof name === "string" ? name : "";
+      rust.mapIdx = -1;
+    }
+  }
+  function rustFromWorker(ev) {
+    const msg = ev && ev.data;
+    if (!Array.isArray(msg) || msg[0] !== "frame" || betterHud()) return;
+    try {
+      if (typeof msg[5] === "string" && msg[5]) rustRoster(msg[1], msg[4], msg[5]);
+      if (typeof msg[3] === "string" && msg[3] !== "[]") rustKills(msg[1], msg[3]);
+      rust.events++;
+    } catch (e) {
+      if (!rust.warned) {
+        rust.warned = true;
+        warn("Reading the match", e);
+      }
+    }
+  }
+  (() => {
+    const Native = window.Worker;
+    if (typeof Native !== "function") return;
+    const WORKER = /(?:^|\/)rust\/worker\.js(?:[?#]|$)/;
+    try {
+      window.Worker = new Proxy(Native, {
+        construct(target, args, newTarget) {
+          const w = Reflect.construct(target, args, newTarget);
+          try {
+            if (WORKER.test(String(args[0]))) {
+              const post = w.postMessage;
+              w.postMessage = function (msg) {
+                try { rustToWorker(msg); } catch (e) { warn("Reading the match", e); }
+                return post.apply(this, arguments);
+              };
+              w.addEventListener("message", rustFromWorker);
+            }
+          } catch (e) { warn("Watching the game's engine", e); }
+          return w;
+        },
+      });
+    } catch (e) { warn("Watching the game's engine", e); }
   })();
   function noteSocket(url) {
     const u = new URL(String(url), location.href);

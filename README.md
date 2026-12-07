@@ -7,7 +7,7 @@
 **Match History for Shell Shockers: your kills, deaths and KDR from every match, a live scoreboard, and pictures to share.**
 
 [![Install](https://img.shields.io/badge/Install-Stats%20Mod-0b93bd?style=for-the-badge)](https://raw.githubusercontent.com/Virojet/Shell-Shockers-Stats-Mod/main/Shell-Shockers-Stats-Mod.user.js)
-![Version](https://img.shields.io/badge/version-2.0.8-0C576F?style=for-the-badge)
+![Version](https://img.shields.io/badge/version-2.0.9-0C576F?style=for-the-badge)
 ![License](https://img.shields.io/badge/license-MIT-13ba65?style=for-the-badge)
 [![Installs](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fabacus.jasoncameron.dev%2Fget%2Fvirojet-stats-mod%2Finstalls&query=%24.value&label=installs&color=2ea44f&style=for-the-badge)](#privacy)
 
@@ -39,6 +39,10 @@ Both are in the game's own Settings and are kept when you press **Confirm**.
 |---|---|
 | Keybindings ▸ **Match History** | The key that opens it, `\` to start with. Click the box and press a key. Backspace there means no key. |
 | Misc ▸ More options ▸ **Show match history button** | Shows the round button (on to start with). The key works either way. |
+
+## Fixed in 2.0.9
+
+- **Shell Shockers 1.1:** the Stats Mod records matches again. 1.1 runs matches in a new engine, in a background worker, so the game's code and the match's connection were out of the Stats Mod's reach and nothing was counted. It now reads the player list, your place in it, each kill in the kill feed, the map and the match code from the messages that engine sends the page. It only reads them: nothing is changed or sent. A kill the scoreboard leaves off (a trade) still counts once, and a player who leaves keeps their row. Shell Shockers 1.0 works as before. (Not yet checked in a real 1.1 match.)
 
 ## Fixed in 2.0.8
 
